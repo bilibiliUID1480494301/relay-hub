@@ -1,5 +1,7 @@
 # relay-hub · Self-hosted LLM Gateway / 自托管大模型中转站
 
+**简体中文** · [English](README.en.md)
+
 ![CI](https://github.com/bilibiliUID1480494301/relay-hub/actions/workflows/ci.yml/badge.svg)
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
@@ -756,6 +758,7 @@ relayhub.gateway serve --pool %LOCALAPPDATA%/relay-hub/pool.json --api-key my-ma
 |------|------|
 | [docs/PERF.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PERF.md) | 性能：本机基线、串行化点根因、与同类网关对比的正确做法 |
 | [docs/API.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/API.md) | Python API 完整函数列表（建站 / 客户端 / E2E / 渠道池 / 令牌 / 用户与额度） |
+| [docs/PROTOCOL-ROADMAP.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PROTOCOL-ROADMAP.md) | 协议路线图：已支持/计划中的上游协议与兼容性说明 |
 | [docs/SECURITY.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/SECURITY.md) | 请求安全检测（默认关）：正则规则、轻量模型判定、误伤与直通边界 |
 | [docs/PEER.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PEER.md) | 站间协作：配对、取余额/价格（带 advisory 警告）、字节直通与其滥用面 |
 | [docs/PANEL.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PANEL.md) | 用户面板：自助密钥（额度/IP/模型/有效期）、用量与日志导出、审计、改密码与会话、免责边界 |
