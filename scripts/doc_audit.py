@@ -72,6 +72,8 @@ def main(argv: list[str]) -> int:
                 continue
             if base.startswith("/api/paas/"):  # 第三方上游示例（智谱），不属于本站路由
                 continue
+            if base == "/api/setup":          # new-api 的初始化接口，出现在对比章节
+                continue
             if base not in routes:
                 problems.append(f"{name}: 接口不存在 → {ref}")
         for ref in sorted(set(re.findall(r"`(--[a-z][a-z0-9-]+)`", text))):
