@@ -226,59 +226,66 @@ python scripts/bench_full.py --mode compare --threads 16 --requests 40
 - 在改掉之前，直通的定位就是**字段保真工具**（不丢 `reasoning_content`、
   `cache_control`、并行 tool_call），不是加速手段。
 
-## 与 new-api 的对比（2026-11-29 实测）
+## 与 new-api 的对比（2026-11-29 实测，上游不做 pacing）
 
-**环境**：同一台机器、同一个假上游（`scripts/fake_upstream.py --protocol openai-chat`，
-端口 18080）、同一个请求体、16 并发 × 每线程 40 次、每线程一条 keep-alive 连接。
+**条件**：同机、同一个假上游（`--delay 0`，事件不 sleep）、同请求体、
+16 并发 × 每线程 40 次、**客户端每线程复用一条 keep-alive 连接**、每个配置跑 3 次取中位。
 
 | 项 | new-api | relay-hub |
 |---|---|---|
-| 版本 | v1.0.0-rc.52（官方 Windows 二进制） | 0.12.63 |
-| 数据存储 | SQLite（默认，`/api/setup` 报 `database_type: sqlite`） | 无数据库，JSON + 延迟落盘 |
-| 非流式 RPS（三次） | 774 / 497 / **253**（中位 497） | 702 / 687 / **696**（中位 696） |
-| 非流式 p50 | 28.7 ms | 22.5 ms |
-| 流式 RPS | 102 / 114 / **116**（中位 114） | 107 / 108 / **108**（中位 108） |
-| 流式 TTFT p50 | 127.8 ms | 144.3 ms |
-| 常驻内存（空闲→压测峰值） | 195 → 227 MB（流式 249 MB） | 34 → 35.5 MB |
-| 线程数（压测中） | 31 | 7 |
+| 版本 | v1.0.0-rc.52（官方 Windows 二进制，SHA256 已核对） | 0.12.63 |
+| 存储 | SQLite（默认） | JSON + 延迟落盘 |
+| 非流式 RPS | **279**（276–296） | **973**（902–981） |
+| 非流式 p50 | **7.52 ms** | 16.56 ms |
+| 流式 RPS | **252**（240–252） | **426**（420–430） |
+| 流式 TTFT p50 | **10.25 ms** | 37.14 ms |
+| 常驻内存（压测中） | 80–94 MB | 37 MB |
+| 线程数 | 31 | 6 |
 
-### 怎么读这张表
+### 结论（两句话）
 
-1. **非流式能分出高低**：relay-hub 中位 696 RPS 且三次抖动很小（687–702），
-   new-api 中位 497 但极不稳定（253–774）。后者的抖动与"每请求同步写 SQLite"吻合——
-   这也是它线程数 31 而 relay-hub 只有 7 的原因。
-2. **流式这一行没有结论**：两边都卡在 ~110 RPS，而 relay-hub 单独压测（不接 new-api）
-   时能到 1500 RPS。说明**瓶颈在假上游**（它按事件 sleep），不在网关。
-   要比较流式必须换一个不做 pacing 的上游，或换真实 provider 并只比 TTFT 增量。
-3. **内存差 6 倍**：34 MB vs 195–250 MB，主要是 Go 运行时 + SQLite 缓存。
-   在 1 核 512MB 的小机器上，这个差距决定能不能跑。
-4. **TTFT 的 16 ms 差距不能算数**：样本受上游 pacing 支配，且本机噪声大
-   （同一配置三次跑出 253–774 的差异）。要下结论需要 30+ 次取中位、并固定 CPU 频率。
+1. **吞吐 relay-hub 高 3.5 倍（非流式）/ 1.7 倍（流式），但单请求延迟 new-api 低 2.2–3.6 倍。**
+   即：new-api 每个请求更快，但很快封顶（~280 RPS 不再涨）；relay-hub 单请求慢一些，
+   却随并发继续线性增长（16 并发 973 RPS，此前 32 并发测到 1312 RPS）。
+2. **内存 2–2.5 倍差距**（37MB vs 80–94MB），线程数 6 vs 31。
 
-### 公平性说明（必须一起看）
+### 为什么两者曲线形状不同
 
-- new-api 用的是 **SQLite**；换成 MySQL 会改变它的写入成本，结果可能完全不同；
-- 两者都**没有**开启响应缓存（避免把缓存命中算成吞吐）；
-- 两者的假上游都是零延迟，量到的是网关自身开销；
-- 客户端与网关**同机**，CPU 争用对线程数更多的一方更不利（new-api 31 线程）。
+- new-api 每请求要落库（SQLite 同步写）+ 额度预扣，单请求成本低但写路径串行化，
+  并发一高就排队——所以 p50 好看、RPS 封顶。
+- relay-hub 用「延迟合并落盘」（见本文前面 persist 那段），写盘不占请求路径，
+  但每请求的 Python 解析/翻译成本更高——所以 p50 偏高、RPS 能继续涨。
 
-### 复现
+这两种取舍没有绝对优劣：**延迟敏感选 new-api，吞吐/小机器选 relay-hub**。
+
+### 这轮踩的两个压测坑（写下来省下一次）
+
+1. **客户端必须复用连接**：每请求新建连接时，5 轮 16×40 就把 Windows 的
+   16384 个临时端口耗尽（`WinError 10048`），要等 ~2 分钟 TIME_WAIT 才恢复。
+   `scripts/bench_external.py` 已改为每线程一条连接。
+2. **假上游默认 `--delay 0.03`**：不关掉的话流式测试量到的是上游 pacing 上限
+   （两边都卡 ~110 RPS），会把结论带偏。对比流式必须 `--delay 0`。
+
+### 怎么复现
 
 ```bash
-# 1) 假上游（两边共用）
-python scripts/fake_upstream.py --port 18080 --protocol openai-chat
+# 1) 假上游（关键：--delay 0）
+python scripts/fake_upstream.py --port 18080 --protocol openai-chat --delay 0
 
-# 2) new-api：初始化（首次）→ 建渠道指向 127.0.0.1:18080 → 建令牌
-#    注意：new-api 会检查磁盘占用，C 盘接近满时会拒绝服务（system disk overloaded），
-#    本次通过把 TMP/TEMP 指到大容量盘绕开。
+# 2) new-api：初始化 → 建渠道（指向 127.0.0.1:18080）→ 建令牌
+#    注意它检查磁盘占用，C 盘接近满会拒绝服务；把 TMP/TEMP 指到大容量盘可绕开
 
-# 3) relay-hub：同上游、同模型名
+# 3) relay-hub：同上游、同模型名，关掉 IP 限流
 python -m relayhub.gateway serve --port 18799 --api-key benchkey     --pool pool.json --no-request-log --ip-rpm 0
 
-# 4) 压测（两边同一条命令，只换 base/key）
-python scripts/bench_external.py --base http://127.0.0.1:3000 --key sk-xxx     --model bench-model --threads 16 --requests 40 --json newapi.json
-python scripts/bench_external.py --base http://127.0.0.1:18799 --key benchkey     --model bench-model --threads 16 --requests 40 --json relayhub.json
+# 4) 同一命令压两边，只换 base/key
+python scripts/bench_external.py --base http://127.0.0.1:3000 --key sk-xxx     --model bench-model --threads 16 --requests 40 --stream --json newapi.json
+python scripts/bench_external.py --base http://127.0.0.1:18799 --key benchkey     --model bench-model --threads 16 --requests 40 --stream --json relayhub.json
 ```
 
-> 压 relay-hub 时务必加 `--ip-rpm 0`：默认 IP 限流 600/分钟，
-> 640 次请求会撞限流，测出来的 RPS 是假的（本项目实测踩过一次）。
+### 仍不确定的部分
+
+- new-api 用 **SQLite**；换 MySQL 后它的写路径会变，RPS 与 p50 都可能翻转，没测；
+- 两边都未开响应缓存（避免把缓存命中当吞吐）；
+- 本机噪声仍大（同一配置在端口耗尽前测到过 774 vs 253），所以上表给的是"中位 + 区间"，
+  不是单次快照。

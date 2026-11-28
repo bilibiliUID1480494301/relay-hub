@@ -42,8 +42,15 @@ def _stats(values: list[float]) -> dict[str, float]:
             "mean": round(statistics.fmean(values), 2)}
 
 
-def _once(host: str, port: int, path: str, body: bytes, headers: dict, stream: bool):
-    conn = http.client.HTTPConnection(host, port, timeout=120)
+def _once(host: str, port: int, path: str, body: bytes, headers: dict, stream: bool,
+          conn=None):
+    """一次请求。传入 conn 则复用（keep-alive），否则新建。
+
+    必须复用：每次新建连接会在压测里迅速耗尽临时端口
+    （实测 5 轮 16×40 后 WinError 10048）。
+    """
+    if conn is None:
+        conn = http.client.HTTPConnection(host, port, timeout=120)
     started = time.perf_counter()
     conn.request("POST", path, body=body, headers=headers)
     resp = conn.getresponse()
@@ -58,8 +65,7 @@ def _once(host: str, port: int, path: str, body: bytes, headers: dict, stream: b
     else:
         resp.read()
     done = (time.perf_counter() - started) * 1000
-    conn.close()
-    return (first if first is not None else done), done
+    return ((first if first is not None else done), done, conn)
 
 
 def run(base: str, key: str, model: str, threads: int, requests: int,
@@ -79,8 +85,10 @@ def run(base: str, key: str, model: str, threads: int, requests: int,
     if stream:
         headers["Accept"] = "text/event-stream"
 
+    warm_conn = http.client.HTTPConnection(host, port, timeout=120)
     for _ in range(warmup):
-        _once(host, port, path, body, headers, stream)
+        _, _, warm_conn = _once(host, port, path, body, headers, stream, warm_conn)
+    warm_conn.close()
 
     done: list[float] = []
     ttft: list[float] = []
@@ -88,14 +96,21 @@ def run(base: str, key: str, model: str, threads: int, requests: int,
     lock = threading.Lock()
 
     def worker() -> None:
+        conn = http.client.HTTPConnection(host, port, timeout=120)
         for _ in range(requests):
             try:
-                f, d = _once(host, port, path, body, headers, stream)
+                f, d, conn = _once(host, port, path, body, headers, stream, conn)
                 with lock:
                     ttft.append(f); done.append(d)
             except Exception as exc:  # noqa: BLE001
                 with lock:
                     errors.append(f"{type(exc).__name__}: {exc}")
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = http.client.HTTPConnection(host, port, timeout=120)
+        conn.close()
 
     started = time.perf_counter()
     pool = [threading.Thread(target=worker, daemon=True) for _ in range(threads)]
