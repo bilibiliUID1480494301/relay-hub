@@ -494,6 +494,7 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                 )
         elif role == "assistant":
             text_parts = []
+            reasoning_parts: list[str] = []
             tool_uses: list[dict[str, Any]] = []
             if isinstance(content, str):
                 text_parts.append(content)
@@ -504,6 +505,13 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                     ptype = part.get("type")
                     if ptype == "text":
                         text_parts.append(part.get("text", ""))
+                    elif ptype == "thinking":
+                        # DeepSeek 思考模式 + tools 时，历史轮次的思维链**必须回传**，
+                        # 否则上游直接 400（官方文档明写）。Anthropic 用 thinking 块
+                        # 承载同一内容，翻译时不能丢。
+                        reasoning = part.get("thinking")
+                        if isinstance(reasoning, str) and reasoning:
+                            reasoning_parts.append(reasoning)
                     elif ptype == "tool_use":
                         tool_uses.append(
                             {
@@ -518,6 +526,8 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                             }
                         )
             msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
+            if reasoning_parts:
+                msg["reasoning_content"] = "".join(reasoning_parts)
             if tool_uses:
                 # OpenAI 要求带 tool_calls 时 content 必须是字符串（可空）
                 msg["content"] = msg["content"] or ""
@@ -539,6 +549,9 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
         out["web_search_options"] = payload["web_search_options"]
     if converted_tools:
         out["tools"] = converted_tools
+    choice = _tool_choice_to_openai(payload.get("tool_choice"))
+    if choice is not None and out.get("tools"):
+        out["tool_choice"] = choice
     for source, target in (
         ("max_tokens", "max_tokens"),
         ("temperature", "temperature"),
@@ -637,6 +650,50 @@ def _openai_user_content_to_anthropic(content: Any) -> Any:
     return blocks
 
 
+def _tool_choice_to_openai(choice: Any) -> Any:
+    """Anthropic 的 tool_choice → OpenAI 的 tool_choice。
+
+    以前这个字段**整段被丢掉**：客户端发 `{"type":"any"}`（强制调用工具），
+    上游收到的请求里没有 tool_choice，模型于是回一段文本而不是调工具——
+    不报错，只是 Agent 静默失效。
+    """
+    if choice is None:
+        return None
+    if isinstance(choice, str):
+        return choice if choice in ("auto", "none", "required") else None
+    if not isinstance(choice, dict):
+        return None
+    kind = str(choice.get("type") or "")
+    if kind in ("auto", "none"):
+        return kind
+    if kind == "any":
+        return "required"
+    if kind == "tool":
+        name = choice.get("name")
+        if isinstance(name, str) and name:
+            return {"type": "function", "function": {"name": name}}
+    return None
+
+
+def _tool_choice_to_anthropic(choice: Any) -> dict[str, Any] | None:
+    """OpenAI 的 tool_choice → Anthropic 的 tool_choice（反向映射）。"""
+    if choice is None:
+        return None
+    if isinstance(choice, str):
+        return {"auto": {"type": "auto"}, "none": {"type": "none"},
+                "required": {"type": "any"}}.get(choice)
+    if not isinstance(choice, dict):
+        return None
+    kind = str(choice.get("type") or "")
+    if kind in ("auto", "any", "none"):
+        return {"type": kind}
+    if kind == "function":
+        name = (choice.get("function") or {}).get("name")
+        if isinstance(name, str) and name:
+            return {"type": "tool", "name": name}
+    return None
+
+
 def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     """OpenAI Chat Completions 请求 → Anthropic Messages 请求（含 tools/functions/tool 角色互译）。
 
@@ -691,7 +748,11 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
             continue
         if role == "assistant":
             text = _flatten_openai_content(message.get("content"))
+            reasoning = message.get("reasoning_content")
             content_blocks: list[dict[str, Any]] = []
+            if isinstance(reasoning, str) and reasoning:
+                # 顺序不能颠倒：Anthropic 要求 thinking 块在正文之前
+                content_blocks.append({"type": "thinking", "thinking": reasoning})
             if text.strip():
                 content_blocks.append({"type": "text", "text": text})
             for tc in message.get("tool_calls") or []:
@@ -738,6 +799,9 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     ofunctions = payload.get("functions")
     if ofunctions:
         out.setdefault("tools", []).extend(_openai_functions_to_anthropic(ofunctions))
+    choice = _tool_choice_to_anthropic(payload.get("tool_choice"))
+    if choice is not None and out.get("tools"):
+        out["tool_choice"] = choice
     # OpenAI 的联网搜索开关 → Anthropic 的 web_search 服务端工具（原生搜索入口互译）。
     if payload.get("web_search_options") is not None:
         opts = payload["web_search_options"] if isinstance(payload["web_search_options"], dict) else {}
@@ -770,6 +834,12 @@ def to_anthropic_message(data: dict[str, Any], model: str) -> tuple[dict[str, An
     raw_message = choice.get("message") or {}
     text = _flatten_openai_content(raw_message.get("content"))
     content_blocks: list[dict[str, Any]] = []
+    reasoning = raw_message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        # 思维链必须原样带回客户端：Anthropic 方言用 thinking 块承载，
+        # 而 DeepSeek 的思考模式 + tools 又要求它出现在后续历史里，
+        # 丢掉就等于下一轮 400。
+        content_blocks.append({"type": "thinking", "thinking": reasoning})
     if text.strip():
         content_blocks.append({"type": "text", "text": text})
     for tc in raw_message.get("tool_calls") or []:
@@ -1100,6 +1170,11 @@ def _stream_openai_as_anthropic(
         )
 
         text_opened = False
+        # 块索引要动态分配：thinking 若出现必占 0，文本顺延到 1，工具块再往后。
+        # 写死「文本=0、工具=idx+1」在有思维链时会撞索引，客户端拼出乱序内容。
+        thinking_opened = False
+        text_index = 0
+        tool_base = 1
         # OpenAI 把 tool_calls 切成带 index 标记的碎片流过来；这里按 index 聚合。
         # 每个 OpenAI tool_call 对应一个 Anthropic content 块，块索引 = index + 1（文本占 0）。
         tools: dict[int, dict[str, Any]] = {}
@@ -1123,6 +1198,28 @@ def _stream_openai_as_anthropic(
                 cache_read, cache_creation = cache_from_usage(usage)
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
+                thought = delta.get("reasoning_content")
+                if isinstance(thought, str) and thought:
+                    if not thinking_opened:
+                        thinking_opened = True
+                        text_index = 1
+                        tool_base = 2
+                        yield (
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": 0,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            },
+                        )
+                    yield (
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": thought},
+                        },
+                    )
                 piece = delta.get("content")
                 if isinstance(piece, str) and piece:
                     if not text_opened:
@@ -1131,7 +1228,7 @@ def _stream_openai_as_anthropic(
                             "content_block_start",
                             {
                                 "type": "content_block_start",
-                                "index": 0,
+                                "index": text_index,
                                 "content_block": {"type": "text", "text": ""},
                             },
                         )
@@ -1139,7 +1236,7 @@ def _stream_openai_as_anthropic(
                         "content_block_delta",
                         {
                             "type": "content_block_delta",
-                            "index": 0,
+                            "index": text_index,
                             "delta": {"type": "text_delta", "text": piece},
                         },
                     )
@@ -1164,7 +1261,7 @@ def _stream_openai_as_anthropic(
                             "content_block_start",
                             {
                                 "type": "content_block_start",
-                                "index": idx + 1,
+                                "index": tool_base + idx,
                                 "content_block": {
                                     "type": "tool_use",
                                     "id": entry["id"],
@@ -1178,7 +1275,7 @@ def _stream_openai_as_anthropic(
                                 "content_block_delta",
                                 {
                                     "type": "content_block_delta",
-                                    "index": idx + 1,
+                                    "index": tool_base + idx,
                                     "delta": {
                                         "type": "input_json_delta",
                                         "partial_json": argument,
