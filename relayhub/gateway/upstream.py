@@ -473,6 +473,27 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                         image = _anthropic_image_to_openai(part.get("source"))
                         if image is not None:
                             image_parts.append(image)
+                    elif ptype == "document":
+                        # Anthropic 的 document 块（DeepSeek 文件解析同样用它）。
+                        # 以前这类块被直接丢掉：用户以为传了文档，模型什么都没看到。
+                        source = part.get("source") or {}
+                        stype = str(source.get("type") or "")
+                        if stype == "text" and str(source.get("data") or "").strip():
+                            # 纯文本能无损内联，直接拼进正文
+                            text_parts.append(str(source.get("data")))
+                        elif stype == "file":
+                            # file_id 是上游 Files API 的引用，OpenAI 方言里没有对应概念。
+                            # 宁可 400 说清楚，也不要让文档静默消失。
+                            raise UpstreamError(
+                                400,
+                                "document 块带 file_id 时无法翻译为 OpenAI 方言；"
+                                "请改走 Anthropic 方言，或先用 /v1/tools/ocr 取文本",
+                                False,
+                            )
+                        else:
+                            raise UpstreamError(
+                                400, "不支持的 document 来源类型：" + (stype or "空"), False
+                            )
                     elif ptype == "tool_result":
                         tool_results.append(part)
             # 有图时 content 必须用块数组（OpenAI 多模态格式），纯文本保持字符串

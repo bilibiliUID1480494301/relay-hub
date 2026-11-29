@@ -220,3 +220,8 @@ def peer_path() -> Path:
 def guard_path() -> Path:
     """请求安全检测配置（默认不存在 = 关闭）。"""
     return relayhub_home() / "guard.json"
+
+
+def tools_path() -> Path:
+    """OCR / TTS / ASR / Files 的配置与计价（默认不存在 = 关闭）。"""
+    return relayhub_home() / "tools.json"

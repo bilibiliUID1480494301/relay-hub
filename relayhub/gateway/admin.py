@@ -42,6 +42,7 @@ from . import timerules as timerules_module
 from . import mailer as mailer_module
 from . import guard as guard_module
 from . import peer as peer_module
+from . import tools_api as tools_module
 from . import wallpaper as wallpaper_module
 from . import tokens as token_module
 from . import persist as persist_module
@@ -709,6 +710,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/api/mail": self._mail_state,
             "/api/peers": self._peer_state,
             "/api/guard": self._guard_state,
+            "/api/tools": self._tools_state,
             "/api/policy": lambda: self.server.policy.state(),
             "/api/features": lambda: features_module.load(paths.features_path()),
             "/api/providers": providers_module.catalog,
@@ -887,6 +889,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             self._update_settings()
             return
+        if parts == ["api", "tools"]:
+            if method != "POST":
+                self._error(405, "tools 配置：GET 查看 / POST 保存")
+                return
+            self._update_tools()
+            return
+
         if parts == ["api", "guard"]:
             if method != "POST":
                 self._error(405, "安全检测：GET 查看 / POST 保存")
@@ -2347,6 +2356,41 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ---- 站间直通（危险功能，管理面单独标注）----
 
     # ---- 请求安全检测（默认关闭）----
+
+    # ---- OCR / TTS / ASR / Files（原生单位计价）----
+
+    def _tools_state(self) -> None:
+        cfg = tools_module.load(paths.tools_path())
+        self._send_json(200, tools_module.public(cfg))
+
+    def _update_tools(self) -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        old = tools_module.load(paths.tools_path())
+        pricing = body.get("pricing") or {}
+        cfg = tools_module.ToolsConfig(
+            enabled=bool(body.get("enabled")),
+            base_url=str(body.get("base_url") or "").strip().rstrip("/"),
+            api_key=str(body.get("api_key") or "") or old.api_key,
+            timeout=min(900.0, max(10.0, float(body.get("timeout") or 300.0))),
+            kinds=tuple(k for k in (body.get("kinds") or tools_module.KINDS)
+                        if k in tools_module.KINDS),
+            pricing=tools_module.ToolPricing(
+                ocr_per_page=float(pricing.get("ocr_per_page") or 0.0015),
+                tts_per_1k_chars=float(pricing.get("tts_per_1k_chars") or 0.3),
+                asr_per_second=float(pricing.get("asr_per_second") or 0.00022),
+                quota_per_yuan=float(pricing.get("quota_per_yuan") or 1000.0),
+            ),
+        )
+        if cfg.enabled and not cfg.base_url.startswith(("http://", "https://")):
+            self._error(400, "启用前需要填写 http(s) 上游地址")
+            return
+        tools_module.save(paths.tools_path(), cfg)
+        audit_module.record("tools.save", path=paths.audit_path(),
+                            enabled=cfg.enabled, base_url=cfg.base_url,
+                            kinds=list(cfg.kinds))
+        self._send_json(200, tools_module.public(cfg))
 
     def _guard_state(self) -> None:
         cfg = guard_module.load(paths.guard_path())

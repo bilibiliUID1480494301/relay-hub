@@ -76,21 +76,81 @@ DeepSeek 思考模式下，思维链放在与 `content` 同级的 `reasoning_con
 思考模式下 `temperature` / `presence_penalty` / `frequency_penalty` **不生效**
 （不报错、被忽略）；`top_p` 在各模型上行为不同，见下表。
 
-## DeepSeek 新增的独立端点：不做代理
+## OCR / TTS / ASR / Files：原生代理
 
-DeepSeek 现在提供三个与对话无关的独立接口：
+这四个端点走**独立链路**，与对话转发不共用解析与 SSE：
 
-| 端点 | 能力 | 计费 | 为什么不代理 |
+| 本站路径 | 上游路径 | 传输 | 计价单位 |
 |---|---|---|---|
-| `POST /v1/tools/ocr` | 文档/图片识别，逐页返回文本与坐标 | 每 1000 页 1.5 元 | `multipart/form-data` + 100 MiB 上传 + 最长 180 秒；本站的计费单位是 token，没有页数计价模型 |
-| `POST /v1/tools/tts` | 文字转语音，整段或 WebSocket 流式 | 每万字符 3 元（限时 1.5） | 响应是**二进制音频流**，与现有的 SSE/JSON 转发链路不兼容；WebSocket 更是一整套新传输 |
-| `POST /v1/tools/asr` | 音频转文字，单次请求 | 每小时 0.78 元（限时 0.39） | `multipart` 上传 + 8 MiB / 120 秒上限；同样没有对应的计价口径 |
+| `POST /v1/tools/ocr` | `POST /v1/tools/ocr` | multipart 上传 → JSON | **页**（响应 `page_count`） |
+| `POST /v1/tools/tts` | `POST /v1/tools/tts` | JSON → **二进制音频流** | **字符**（请求文本，汉字 2 / 其他 1） |
+| `POST /v1/tools/asr` | `POST /v1/tools/asr` | multipart 上传 → JSON | **秒**（响应 `duration_ms`） |
+| `POST /files` | `POST /files` | multipart 上传 → JSON | 不计费 |
 
-这三个都属于"另一类产品"，接进来需要：新增计价单位（页/字符/小时）、
-二进制与 multipart 转发、以及各自的上传时长与断连语义。
-**当前不做**：做进来之后计费与配额语义会与现有的 token 记账打架。
+### 为什么保留原生单位
 
-需要这些能力时，客户端直连 DeepSeek 的端点更清晰；网关只负责对话与工具转发。
+把页/字符/秒折算成 token，会得到一个既不能解释、也无法对账的数字：
+用户问"这 3 页为什么扣了 1200"，没人答得出来。所以额度按原生单位折算，
+日志里原样记三个字段：
+
+```json
+{"unit_kind": "page", "units": 3, "unit_price": 0.0015, "cost_yuan": 0.0045}
+```
+
+成本 → 额度的换算由 `quota_per_yuan` 决定（默认 1 元 = 1000 额度单位），
+改这一个数就能调整整体加价倍率。
+
+### 配置
+
+`<home>/tools.json`，或管理面 `GET/POST /api/tools`：
+
+```json
+{
+  "enabled": true,
+  "base_url": "https://api.deepseek.com",
+  "api_key": "上游密钥",
+  "timeout": 300,
+  "kinds": ["ocr", "tts", "asr", "files"],
+  "pricing": {
+    "ocr_per_page": 0.0015,
+    "tts_per_1k_chars": 0.3,
+    "asr_per_second": 0.00022,
+    "quota_per_yuan": 1000
+  }
+}
+```
+
+未配置时这四个路径与不存在等价（404）。
+
+### 边界
+
+- **上传上限 100 MiB**：超过直接 413，不先读进内存；
+- **计费取不到就记 0**：OCR 缺 `page_count`、ASR 缺 `duration_ms` 时不按体积猜——
+  猜错让账单对不上，比漏收一次更难查；
+- **TTS 是二进制**：边收边发，代理层不解析音频，也不做转码；
+- **鉴权、黑名单、配额、审计与对话链路一致**：令牌、IP 拉黑、额度扣减都照常，
+  区别只在计费单位；
+- **不支持 WebSocket 版 TTS**：整段合成够用；实时流式需要另一套传输，
+  等有明确需求再做。
+
+**注意客户端断开的语义**：上游在文件接收完成后会继续识别并照常计费。
+本代理在断开时无法取消上游任务，这笔钱仍然会产生——需要按上游的限速
+（每账号并发 15 个识别）自行控制提交节奏。
+
+## 文件解析（Files API + document 块）
+
+两段式：先 `POST /files` 拿 `file_id`，再在消息里引用 `document` 块。
+
+| 场景 | 行为 |
+|---|---|
+| Anthropic 方言 → Anthropic 上游 | `document` 块原样透传，`file_id` 正常工作 |
+| Anthropic 方言 → OpenAI 上游，`source.type = "text"` | 文本内联进正文（无损） |
+| Anthropic 方言 → OpenAI 上游，`source.type = "file"` | **返回 400 并说明原因** |
+| `file_id` 引用 | 本代理不缓存文件，也不做二次解析，直接交给上游 |
+
+`file_id` 在 OpenAI 方言里没有对应概念，硬塞会变成"文档静默消失"——
+用户以为传了，模型什么都没看到。所以这里选择明确报错，并提示两条出路：
+改走 Anthropic 方言，或先用 `/v1/tools/ocr` 取文本再发。
 
 ## 另外三个对话侧的新特性
 

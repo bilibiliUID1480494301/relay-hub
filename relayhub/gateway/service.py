@@ -37,6 +37,7 @@ from . import mailer as mailer_module
 from . import guard as guard_module
 from . import inproc
 from . import peer as peer_module
+from . import tools_api as tools_module
 from . import a2a as a2a_module
 from . import e2e as e2e_module
 from . import mcp as mcp_module
@@ -4227,6 +4228,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             # 内部仍会 loopback 调本站公开接口，令牌/额度/限流照常生效。
             self._peer_forward()
             return
+        tools_kind = {"/v1/tools/ocr": "ocr", "/v1/tools/tts": "tts",
+                      "/v1/tools/asr": "asr", "/files": "files"}.get(path)
+        if tools_kind:
+            self._tools_proxy(tools_kind)
+            return
         if path == "/v1/embeddings":
             self._handle_embeddings()
             return
@@ -4687,6 +4693,112 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "error": {
             "code": mcp_module.JSONRPC_METHOD_NOT_FOUND,
             "message": f"未知方法 {method}（支持 initialize / tools/list / tools/call）"}})
+
+    def _tools_proxy(self, kind: str) -> None:
+        """OCR / TTS / ASR / Files 的原生代理。
+
+        与对话链路的差别：body 原样转发（multipart 不解析），响应原样回传
+        （TTS 是二进制音频）。共用的是鉴权、黑名单、配额与审计。
+
+        计费取原生单位：OCR 用响应里的 page_count、ASR 用 duration_ms、
+        TTS 用请求文本的计费字符数。取不到就记 0，不按体积猜。
+        """
+        import http.client
+        from urllib.parse import urlsplit
+
+        cfg = tools_module.load(paths.tools_path())
+        if not cfg.enabled or kind not in cfg.kinds:
+            self._error(404, "未知路径 " + self.path.split("?")[0], "not_found_error")
+            return
+        if not cfg.base_url:
+            self._error(503, "未配置 tools 上游地址（tools.json）", "api_error")
+            return
+
+        started = time.monotonic()
+        authorized, identity = self._authenticate("openai")
+        if not authorized:
+            self._log_request(started=started, dialect=kind, identity=None,
+                              ok=False, status=401, reason="unauthorized")
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > tools_module.MAX_UPLOAD:
+            self._error(413, "文件过大（上限 100 MiB）", "invalid_request_error")
+            return
+        body = self._read_body_bytes(length) if length else b""
+        request_json = None
+        if kind == "tts":
+            try:
+                request_json = json.loads(body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._error(400, "TTS 请求体不是合法 JSON：" + str(exc), "invalid_request_error")
+                return
+
+        parts = urlsplit(cfg.base_url)
+        scheme = "https" if parts.scheme == "https" else "http"
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or (443 if scheme == "https" else 80)
+        target = (parts.path.rstrip("/") if parts.path else "") + tools_module.upstream_path(kind)
+        headers = {
+            "Content-Type": self.headers.get("Content-Type") or "application/json",
+            "Authorization": "Bearer " + cfg.api_key,
+        }
+        if length:
+            headers["Content-Length"] = str(length)
+
+        conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=cfg.timeout)
+        try:
+            conn.request("POST", target, body=body, headers=headers)
+            upstream = conn.getresponse()
+            ctype = upstream.getheader("Content-Type") or "application/json"
+            response_json = None
+            if kind == "tts":
+                # 二进制音频：边收边发
+                self.send_response(upstream.status)
+                self._echo_request_id()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                while True:
+                    chunk = upstream.read(8192)
+                    if not chunk:
+                        break
+                    self._write_chunk(chunk)
+                self._end_chunks()
+            else:
+                payload = upstream.read()
+                self.send_response(upstream.status)
+                self._echo_request_id()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                if upstream.status == 200:
+                    try:
+                        response_json = json.loads(payload.decode("utf-8") or "{}")
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        response_json = None
+
+            unit_kind, units = tools_module.units_for(kind, request_json, response_json)
+            charge = tools_module.quota_units(kind, units, cfg.pricing)
+            self._record(identity, upstream.status == 200, charge, 0)
+            fields = tools_module.record_fields(kind, unit_kind, units, cfg.pricing)
+            audit_module.record("tools.call", path=paths.audit_path(), kind=kind,
+                                status=upstream.status, charge=charge,
+                                ip=self._client_ip(), **fields)
+            self._log_request(started=started, dialect=kind, identity=identity,
+                              ok=upstream.status == 200, status=upstream.status,
+                              tokens_in=charge, reason=unit_kind + ":" + format(units, "g"))
+        except OSError as exc:
+            self._error(502, "上游调用失败：" + str(exc), "api_error")
+            self._log_request(started=started, dialect=kind, identity=identity,
+                              ok=False, status=502, reason=str(exc)[:100])
+        finally:
+            conn.close()
 
     def _handle_embeddings(self) -> None:
         """/v1/embeddings：RAG/文本工具的向量端点（OpenAI 协议形态）。
