@@ -1266,6 +1266,7 @@ function renderAuth(showRegister){
      +'<label style="flex:1 1 120px">验证码<input id="a-code" inputmode="numeric" maxlength="6"></label>'
      +'<button class="ghost" id="a-send" style="flex:0 0 auto">获取验证码</button></div>'
      +'<p class="sub" style="margin:2px 0 0">本站开启邮件服务时必须填验证码；未开启时留空即可。</p>'
+     +'<label style="margin-top:8px">推荐码（选填）<input id="a-ref" maxlength="8" placeholder="别人的邀请码"></label>'
     :'';
   box.innerHTML='<h2>'+(showRegister?'注册账号':'登录')+'</h2>'
     +'<p class="sub">'+(showRegister?'注册后自动获得一把 API Key':'用站点账号登录，管理你自己的密钥')+'</p>'
@@ -1277,7 +1278,12 @@ function renderAuth(showRegister){
     +'<p class="sub" style="margin-top:12px">'
       +(showRegister?'已有账号？<button class="link" id="a-switch">去登录</button>'
                     :'没有账号？<button class="link" id="a-switch">注册</button> · <button class="link" id="a-forgot">忘记密码</button>')+'</p>';
-  if(showRegister&&document.getElementById('a-send')) sendCodeButton('a-send','a-mail','register');
+  if(showRegister){
+    var preset=new URLSearchParams(location.search).get('ref');
+    var box2=document.getElementById('a-ref');
+    if(preset&&box2) box2.value=preset.toUpperCase().slice(0,8);
+    if(document.getElementById('a-send')) sendCodeButton('a-send','a-mail','register');
+  }
   if(!showRegister&&document.getElementById('a-forgot')){
     document.getElementById('a-forgot').onclick=function(){renderReset();};
   }
@@ -1296,6 +1302,8 @@ async function doRegister(){
     password:document.getElementById('a-pass').value};
   if(document.getElementById('a-mail')) body.email=document.getElementById('a-mail').value.trim();
   if(document.getElementById('a-code')) body.code=document.getElementById('a-code').value.trim();
+  var refBox=document.getElementById('a-ref');
+  if(refBox&&refBox.value.trim()) body.ref=refBox.value.trim().toUpperCase();
   var j=await api('/api/auth/register',body);
   if(!j.ok){document.getElementById('a-err').textContent=j.error||'注册失败';return;}
   boot();
