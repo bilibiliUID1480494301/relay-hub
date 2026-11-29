@@ -37,6 +37,7 @@ from . import mailer as mailer_module
 from . import guard as guard_module
 from . import alerts as alerts_module
 from . import notify as notify_module
+from . import referral as referral_module
 from . import ws as ws_module
 from . import money
 from . import inproc
@@ -2076,6 +2077,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                         self.users.mutate(lambda pool: pool.set_email(user.user_id, email))
                     except Exception:
                         pass
+                ref_code = str(body.get("ref") or body.get("invite") or "").strip()
+                if ref_code:
+                    why = self._referral_store().bind(ref_code, user.user_id)
+                    if why:
+                        print("推荐码未绑定：" + why, file=sys.stderr)
                 audit_module.record(
                     "panel.register",
                     path=paths.audit_path(),
@@ -2175,6 +2181,20 @@ class RelayHandler(BaseHTTPRequestHandler):
             if path == "/api/user/email":
                 self._user_email(user)
                 return
+            if path == "/api/user/referral":
+                cfg = referral_module.load(paths.referral_path())
+                store = self._referral_store()
+                code = store.code_of(user.user_id)
+                base = (self.public_base_url() if hasattr(self, "public_base_url") else "") or ""
+                self._send_json(200, {
+                    "ok": True,
+                    "enabled": cfg.enabled,
+                    "code": code,
+                    "link": (base + "/?ref=" + code) if base else ("?ref=" + code),
+                    "tiers": [t.to_dict() for t in cfg.tiers],
+                    "stats": store.stats(cfg, user.user_id),
+                })
+                return
             if path == "/api/user/redeem":
                 body = self._read_json() or {}
                 if self.redeem is None:
@@ -2192,6 +2212,23 @@ class RelayHandler(BaseHTTPRequestHandler):
                         target.quota += credits
 
                 self.users.mutate(_add_quota)
+
+                # 首充返利：只在这一刻结算一次（兑换 = 本站的充值动作）
+                referral_cfg = referral_module.load(paths.referral_path())
+                outcome = self._referral_store().on_first_charge(
+                    referral_cfg, user.user_id, credits
+                )
+                if outcome:
+                    def _credit_referrer(pool: Any) -> None:
+                        target = pool.get(outcome["referrer"])
+                        if target is None:
+                            return
+                        if target.quota < 0:
+                            target.used = max(0, target.used - outcome["rebate"])
+                        else:
+                            target.quota += outcome["rebate"]
+                    self.users.mutate(_credit_referrer)
+
                 fresh = self.users.pool.get(user.user_id)
                 self._send_json(200, {"ok": True, "credits": credits, "quota": fresh.quota})
                 return
@@ -3072,6 +3109,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._error(401, "凭证无效或已吊销", "authentication_error", dialect)
         return False, None
 
+
+    def _referral_store(self) -> "referral_module.ReferralStore":
+        store = getattr(self.server, "_referral_store", None)
+        if store is None:
+            store = referral_module.ReferralStore(paths.referral_path())
+            self.server._referral_store = store  # type: ignore[attr-defined]
+        return store
 
     def _maybe_alert(self, identity: DownstreamToken) -> None:
         """额度跨阈值时推一条预警。只读状态，不改变任何计费结果。"""

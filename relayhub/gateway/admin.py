@@ -44,6 +44,7 @@ from . import guard as guard_module
 from . import peer as peer_module
 from . import alerts as alerts_module
 from . import notify as notify_module
+from . import referral as referral_module
 from . import tools_api as tools_module
 from . import wallpaper as wallpaper_module
 from . import tokens as token_module
@@ -715,6 +716,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/api/tools": self._tools_state,
             "/api/alerts": self._alerts_state,
             "/api/notify": self._notify_state,
+            "/api/referral": self._referral_state,
             "/api/policy": lambda: self.server.policy.state(),
             "/api/features": lambda: features_module.load(paths.features_path()),
             "/api/providers": providers_module.catalog,
@@ -893,6 +895,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             self._update_settings()
             return
+        if parts == ["api", "referral"]:
+            if method != "POST":
+                self._error(405, "推荐计划：GET 查看 / POST 保存")
+                return
+            self._update_referral()
+            return
+
         if parts == ["api", "notify"]:
             if method != "POST":
                 self._error(405, "推送通道：GET 查看 / POST 保存")
@@ -2387,6 +2396,44 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ---- 余额预警推送（WebSocket /ws/notify）----
 
     # ---- 告警推送通道（webhook / Bark / Gotify / 邮件）----
+
+    # ---- 推荐计划（首充返利 + 人数阶梯）----
+
+    def _referral_state(self) -> None:
+        self._send_json(200, referral_module.load(paths.referral_path()).to_dict())
+
+    def _update_referral(self) -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        tiers = []
+        for item in (body.get("tiers") or []):
+            if isinstance(item, dict):
+                try:
+                    tiers.append(referral_module.Tier(int(item.get("count") or 0),
+                                                      float(item.get("percent") or 0)))
+                except (TypeError, ValueError):
+                    continue
+        if not tiers:
+            self._error(400, "至少需要一档阶梯")
+            return
+        for tier in tiers:
+            if tier.count < 1:
+                self._error(400, "阶梯人数必须 >= 1")
+                return
+            if not 0 < tier.percent <= 0.5:
+                self._error(400, "返利比例需在 (0, 50%] 之间——超过一半就是在送钱")
+                return
+        cfg = referral_module.ReferralConfig(
+            enabled=bool(body.get("enabled")),
+            tiers=sorted(tiers, key=lambda t: t.count),
+            reward_cap=max(0, int(body.get("reward_cap") or 0)),
+            note=str(body.get("note") or "")[:200],
+        )
+        referral_module.save(paths.referral_path(), cfg)
+        audit_module.record("referral.save", path=paths.audit_path(),
+                            enabled=cfg.enabled, tiers=[t.to_dict() for t in cfg.tiers])
+        self._send_json(200, cfg.to_dict())
 
     def _notify_state(self) -> None:
         self._send_json(200, notify_module.public(notify_module.load(paths.notify_path())))

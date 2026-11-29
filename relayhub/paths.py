@@ -235,3 +235,8 @@ def alerts_path() -> Path:
 def notify_path() -> Path:
     """告警推送通道配置（webhook / Bark / Gotify / 邮件）。"""
     return relayhub_home() / "notify.json"
+
+
+def referral_path() -> Path:
+    """推荐计划：阶梯配置与绑定关系（默认关闭）。"""
+    return relayhub_home() / "referral.json"

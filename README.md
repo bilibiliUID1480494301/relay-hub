@@ -759,6 +759,7 @@ relayhub.gateway serve --pool %LOCALAPPDATA%/relay-hub/pool.json --api-key my-ma
 | [docs/PERF.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PERF.md) | 性能：本机基线、串行化点根因、与同类网关对比的正确做法 |
 | [docs/API.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/API.md) | Python API 完整函数列表（建站 / 客户端 / E2E / 渠道池 / 令牌 / 用户与额度） |
 | [docs/TRANSPORT-ROADMAP.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/TRANSPORT-ROADMAP.md) | 传输层路线图（asyncio）：方案、验收门槛与「什么时候才值得做」 |
+| [docs/REFERRAL.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/REFERRAL.md) | 推荐计划：首充返利、人数阶梯、防刷边界 |
 | [docs/NOTIFY.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/NOTIFY.md) | 告警推送：webhook / Bark / Gotify / 邮件（离线也能收到） |
 | [docs/WS.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/WS.md) | WebSocket：余额预警推送（零依赖）、TTS 流式（可选依赖） |
 | [docs/TOOLS.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/TOOLS.md) | 工具调用转发：字段映射、流式索引、DeepSeek 的既有行为与限制 |
