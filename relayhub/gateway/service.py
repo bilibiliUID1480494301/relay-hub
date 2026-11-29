@@ -35,6 +35,7 @@ from .. import __version__ as relayhub_version
 from . import audit as audit_module
 from . import mailer as mailer_module
 from . import guard as guard_module
+from . import inproc
 from . import peer as peer_module
 from . import a2a as a2a_module
 from . import e2e as e2e_module
@@ -2606,6 +2607,41 @@ class RelayHandler(BaseHTTPRequestHandler):
             "Accept": self.headers.get("Accept") or "application/json",
             "X-Peer-Forwarded-By": peer.peer_id,
         }
+
+        # 进程内直调：省掉出口站多发一次 HTTP 给自己的往返。
+        # 失败（含流式分帧异常）一律回退下面的 loopback HTTP，行为不劣化。
+        if os.environ.get("RELAYHUB_INPROC_FORWARD", "1") != "0":
+            try:
+                resp = inproc.dispatch(self.server, target, body, headers,
+                                       client_ip=self._client_ip())
+                self.send_response(resp.status)
+                for key, value in resp.headers:
+                    if key.lower() in ("transfer-encoding", "connection", "content-length"):
+                        continue
+                    self.send_header(key, value)
+                # 头必须在 end_headers() 之前全部发完：之后再 send_header
+                self.send_header("X-Peer-Forwarded", peer.peer_id)
+                if resp.header("Content-Type").startswith("text/event-stream"):
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for chunk in resp.body:
+                        self._write_chunk(chunk)
+                    self._end_chunks()
+                    bytes_sent = 0
+                else:
+                    payload = b"".join(resp.body)
+                    bytes_sent = len(payload)
+                    self.send_header("Content-Length", str(bytes_sent))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                audit_module.record("peer.forward", path=paths.audit_path(),
+                                    peer=peer.peer_id, dialect=dialect, target=target,
+                                    status=resp.status, bytes=bytes_sent, mode="inproc",
+                                    ip=self._client_ip())
+                return
+            except Exception as exc:  # noqa: BLE001 - 任何异常都退回 HTTP
+                print(f"站间直通：进程内调用失败，回退 loopback（{exc}）", file=sys.stderr)
+
         try:
             conn, ckey = _peer_conn("http", "127.0.0.1", port)
             try:

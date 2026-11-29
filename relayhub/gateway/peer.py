@@ -79,6 +79,22 @@ class PeerStore:
         return raw
 
     def list(self) -> list[Peer]:
+        try:
+            stat = self.path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            stamp = (0, 0)
+        key = str(self.path)
+        with _CACHE_LOCK:
+            cached = _LIST_CACHE.get(key)
+            if cached is not None and cached[0] == stamp:
+                return list(cached[1])
+        peers = self._list_uncached()
+        with _CACHE_LOCK:
+            _LIST_CACHE[key] = (stamp, list(peers))
+        return peers
+
+    def _list_uncached(self) -> list[Peer]:
         return [
             Peer(
                 peer_id=pid,
@@ -113,12 +129,30 @@ class PeerStore:
             return True
 
     def touch(self, peer_id: str) -> None:
+        """记 last_seen。**按分钟节流**：它只是观测数据，不值得每请求写盘。"""
+        token = (str(self.path), peer_id)
+        now = time.time()
+        with _CACHE_LOCK:
+            last = _TOUCH_AT.get(token, 0.0)
+            if now - last < TOUCH_INTERVAL:
+                return
+            _TOUCH_AT[token] = now
         with self._lock:
             data = self._read()
             item = (data.get("peers") or {}).get(peer_id)
             if item:
                 item["last_seen"] = time.time()
                 write_json_atomic(self.path, data)
+
+
+# 每请求读一次 peers.json、还顺手写一次 last_seen —— 直通实测只有 220 RPS，
+# 而同跳数的公开接口路径是 1000+，差距就在这里：每个请求一次磁盘读 + 一次
+# 原子写（写临时文件 + os.replace）。
+# 缓存按 (mtime_ns, size) 失效：管理面改文件后下一次请求就能看到。
+_LIST_CACHE: dict[str, tuple[tuple[int, int], list["Peer"]]] = {}
+_TOUCH_AT: dict[tuple[str, str], float] = {}
+_CACHE_LOCK = threading.Lock()
+TOUCH_INTERVAL = 60.0
 
 
 def new_token() -> str:

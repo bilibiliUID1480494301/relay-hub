@@ -183,6 +183,8 @@ def test_forward_requires_peer_token_and_dialect(forward_relay) -> None:
                                   "X-Peer-Path": "/v1/chat/completions"})
     assert status == 200, raw[:200]
     assert headers.get("X-Peer-Forwarded") == "lab"
+    # 回归：早先 X-Peer-Forwarded 在 end_headers 之后才发，被写进了正文
+    assert raw.lstrip().startswith(b"{"), raw[:80]
     # 字节直通：回来的就是本站公开接口的响应，未被改写
     assert b"choices" in raw or b"content" in raw
 
