@@ -94,8 +94,18 @@ DeepSeek 思考模式下，思维链放在与 `content` 同级的 `reasoning_con
 日志里原样记三个字段：
 
 ```json
-{"unit_kind": "page", "units": 3, "unit_price": 0.0015, "cost_yuan": 0.0045}
+{"unit_kind": "page", "units": 3,
+ "unit_price": 0.0015, "unit_price_str": "0.001500000",
+ "cost_yuan": 0.0045, "cost_yuan_str": "0.004500000"}
 ```
+
+**金额一律精确到 9 位小数**，用 `Decimal` 计算，不用 float：
+单页成本 0.0015 元、单字符 0.0003 元，6 位小数不足以精确到"一个字"，
+而浮点累加几千次会差出可观测的量。
+
+日志同时给两种形态：`cost_yuan` 是数值（便于聚合），`cost_yuan_str` 是
+固定 9 位的字符串（便于逐笔对账）——JSON 浮点会把 `0.004500000` 写成 `0.0045`，
+尾零丢失后核对时容易怀疑少记了位。
 
 成本 → 额度的换算由 `quota_per_yuan` 决定（默认 1 元 = 1000 额度单位），
 改这一个数就能调整整体加价倍率。
@@ -162,3 +172,61 @@ DeepSeek 思考模式下，思维链放在与 `content` 同级的 `reasoning_con
 
 内容安全这条要注意：**上游审核不能当本站的策略**——它只决定上游收不收，
 本站的黑名单、限流、审计仍然要自己做。
+
+### 上游是 new-api（模型型 ASR / TTS）
+
+国内中转站普遍把音频能力包装成**模型名**（`deepseek-asr`、`deepseek-tts`），
+请求走 OpenAI 的音频端点，而不是 DeepSeek 的 `/v1/tools/*`。两者都支持，
+用 `paths` 切换：
+
+```json
+{
+  "enabled": true,
+  "base_url": "https://hub.example.com",
+  "api_key": "上游密钥",
+  "kinds": ["asr", "tts"],
+  "paths": {
+    "asr": "/v1/audio/transcriptions",
+    "tts": "/v1/audio/speech"
+  }
+}
+```
+
+本站同时接受两种入口，按同一份配置转发：
+
+| 本站入口 | 说明 |
+|---|---|
+| `POST /v1/tools/asr` | DeepSeek 原生形态 |
+| `POST /v1/audio/transcriptions` | OpenAI / new-api 形态 |
+| `POST /v1/tools/tts` / `POST /v1/audio/speech` | 同上 |
+
+模型名不用翻译：multipart 里的 `model=deepseek-asr` 原样转发给上游，
+由上游按自己的渠道配置解析。
+
+### 上游只回 token 时怎么计费
+
+OpenAI 形态的转写响应可能只有 `{"text": "..."}`；new-api 会在 `usage` 里
+给出 token 数（它把音频折成了 token）。这时按它的口径记账：
+
+1. 优先用 `duration_ms` / `duration` → **按秒**；
+2. 没有时长但有 `usage.total_tokens` → **1 token = 1 额度单位**，
+   与对话账本可直接相加；
+3. 两者都没有 → 记 0（不按体积猜）。
+
+### 与 new-api 的额度精度对齐
+
+new-api 的做法：内部账本是**整数 quota**，`QuotaPerUnit = 500000`（$1），
+计算过程用十进制定点数，最后 `Round(0)` 取整；倍率非零而结果不大于 0 时记 1。
+
+本站的对应关系：
+
+| new-api | 本站 | 说明 |
+|---|---|---|
+| 整数 quota 账本 | 整数额度单位 | 扣减粒度一致 |
+| `QuotaPerUnit = 500000`/USD | `quota_per_yuan` | 要完全对齐就设 `500000 / USDExchangeRate`（默认 7.3 → 约 68493） |
+| `Round(0)` 取整 | `ROUND_HALF_UP` | 都是四舍五入，不用银行家舍入 |
+| 结果 <=0 时记 1 | `max(1, ...)` | 不出现 0 元调用 |
+
+差异只有一处：本站额外保留**9 位小数的金额原值**（`cost_yuan_str`），
+new-api 只有整数 quota。要逐笔对账时这一列是必要的——整数 quota 取整后
+无法还原真实成本。

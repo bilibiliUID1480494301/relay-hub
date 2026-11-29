@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import money
 from .atomicio import write_json_atomic
 
 # 与上游一致的上传上限；超过直接 413，不先读进内存
@@ -50,6 +51,8 @@ class ToolsConfig:
     pricing: ToolPricing = field(default_factory=ToolPricing)
     # 允许哪些端点；默认全开（enabled 已是一级开关）
     kinds: tuple[str, ...] = KINDS
+    # 每个 kind 对应的上游路径；缺省用 DeepSeek 原生 /v1/tools/*
+    paths: dict[str, str] = field(default_factory=dict)
 
 
 def load(path: Path) -> ToolsConfig:
@@ -70,6 +73,8 @@ def load(path: Path) -> ToolsConfig:
             quota_per_yuan=float(price.get("quota_per_yuan", 1000.0)),
         ),
         kinds=tuple(str(k) for k in (raw.get("kinds") or KINDS) if str(k) in KINDS),
+        paths={str(k): str(v) for k, v in (raw.get("paths") or {}).items()
+               if str(k) in KINDS and str(v).startswith("/")},
     )
 
 
@@ -80,6 +85,7 @@ def save(path: Path, cfg: ToolsConfig) -> None:
         "api_key": cfg.api_key,
         "timeout": cfg.timeout,
         "kinds": list(cfg.kinds),
+        "paths": dict(cfg.paths),
         "pricing": {
             "ocr_per_page": cfg.pricing.ocr_per_page,
             "tts_per_1k_chars": cfg.pricing.tts_per_1k_chars,
@@ -97,6 +103,7 @@ def public(cfg: ToolsConfig) -> dict[str, Any]:
         "has_api_key": bool(cfg.api_key),
         "timeout": cfg.timeout,
         "kinds": list(cfg.kinds),
+        "paths": dict(cfg.paths),
         "pricing": {
             "ocr_per_page": cfg.pricing.ocr_per_page,
             "tts_per_1k_chars": cfg.pricing.tts_per_1k_chars,
@@ -106,13 +113,28 @@ def public(cfg: ToolsConfig) -> dict[str, Any]:
     }
 
 
-def upstream_path(kind: str) -> str:
-    return {
-        "ocr": "/v1/tools/ocr",
-        "tts": "/v1/tools/tts",
-        "asr": "/v1/tools/asr",
-        "files": "/files",
-    }[kind]
+# 上游有两种形态，都能配：
+#   * DeepSeek 原生：/v1/tools/{ocr,tts,asr}
+#   * new-api / OpenAI 兼容：/v1/audio/{transcriptions,speech}
+# 后者是国内中转站把 ASR/TTS 当"模型"卖时的普遍形态（模型名如 deepseek-asr）。
+DEFAULT_PATHS = {
+    "ocr": "/v1/tools/ocr",
+    "tts": "/v1/tools/tts",
+    "asr": "/v1/tools/asr",
+    "files": "/files",
+}
+OPENAI_AUDIO_PATHS = {
+    "tts": "/v1/audio/speech",
+    "asr": "/v1/audio/transcriptions",
+    "files": "/files",
+    "ocr": "/v1/tools/ocr",
+}
+
+
+def upstream_path(kind: str, cfg: "ToolsConfig | None" = None) -> str:
+    if cfg is not None and kind in cfg.paths:
+        return cfg.paths[kind]
+    return DEFAULT_PATHS[kind]
 
 
 def tts_chars(payload: dict[str, Any]) -> int:
@@ -132,39 +154,84 @@ def units_for(kind: str, request_body: dict[str, Any] | None, response: dict[str
     if kind == "tts":
         return ("char", float(tts_chars(request_body or {})))
     if kind == "asr":
-        ms = (response or {}).get("duration_ms")
+        body = response or {}
+        ms = body.get("duration_ms")
         if isinstance(ms, (int, float)) and ms > 0:
             return ("second", round(float(ms) / 1000.0, 2))
+        seconds = body.get("duration")
+        if isinstance(seconds, (int, float)) and seconds > 0:
+            return ("second", round(float(seconds), 2))
+        # new-api 把音频折成 token 上报（模型型 ASR）。这时按它的口径走：
+        # 1 token = 1 额度单位，与对话链路一致，账单能直接相加。
+        usage = body.get("usage") or {}
+        total = usage.get("total_tokens")
+        if isinstance(total, (int, float)) and total > 0:
+            return ("token", float(total))
         return ("second", 0.0)
     return ("request", 0.0)
 
 
-def cost_yuan(kind: str, units: float, pricing: ToolPricing) -> float:
+def cost_yuan(kind: str, units: float, pricing: ToolPricing) -> money.Decimal:
+    """按原生单位算成本（Decimal，9 位小数）。
+
+    浮点累加几千次会差出可观测的量，而单价小到 0.0015 元/页时，
+    6 位小数已经不足以精确到"单个字符"。
+    """
+    u = money.d(units)
     if kind == "ocr":
-        return units * pricing.ocr_per_page
+        return money.q9(u * money.d(pricing.ocr_per_page))
     if kind == "tts":
-        return units / 1000.0 * pricing.tts_per_1k_chars
+        return money.q9(u / money.d(1000) * money.d(pricing.tts_per_1k_chars))
     if kind == "asr":
-        return units * pricing.asr_per_second
-    return 0.0
+        return money.q9(u * money.d(pricing.asr_per_second))
+    return money.ZERO
 
 
-def quota_units(kind: str, units: float, pricing: ToolPricing) -> int:
-    """折算成用户额度单位（整数，向上取整：宁可多扣一点，也不出现 0 元调用）。"""
+def quota_units(kind: str, units: float, pricing: ToolPricing,
+                unit_kind: str = "") -> int:
+    if unit_kind == "token":
+        # 上游已按 token 计费：直接当额度单位扣，不再过一次金额换算
+        return max(1, int(money.d(units).to_integral_value(rounding=money.ROUND_HALF_UP)))
+    """折算成用户额度单位（整数，四舍五入，最少 1）。"""
     if units <= 0:
         return 0
-    return max(1, int(round(cost_yuan(kind, units, pricing) * pricing.quota_per_yuan)))
+    raw = cost_yuan(kind, units, pricing) * money.d(pricing.quota_per_yuan)
+    return max(1, int(raw.to_integral_value(rounding=money.ROUND_HALF_UP)))
 
 
-def record_fields(kind: str, unit_kind: str, units: float, pricing: ToolPricing) -> dict[str, Any]:
-    """写进 reqlog 的原生单位字段，供对账直接读取。"""
+def record_fields(kind: str, unit_kind: str, units: float,
+                  pricing: ToolPricing) -> dict[str, Any]:
+    """写进 reqlog 的原生单位字段，供对账直接读取。
+
+    金额同时给两种形态：
+      * `cost_yuan`      —— 数值，便于聚合与画图；
+      * `cost_yuan_str`  —— 固定 9 位小数的字符串，便于逐笔对账
+        （JSON 浮点会把尾零吃掉，`0.004500000` 会变成 `0.0045`）。
+    """
+    if unit_kind == "token":
+        # 1 token 折算成钱：额度单位 → 元（用 quota_per_yuan 反推）
+        unit_price = money.d(1) / money.d(pricing.quota_per_yuan)
+        return {
+            "unit_kind": "token",
+            "units": round(float(units), 3),
+            "unit_price": money.num(unit_price),
+            "unit_price_str": money.fmt9(unit_price),
+            "cost_yuan": money.num(money.q9(money.d(units) * unit_price)),
+            "cost_yuan_str": money.fmt9(money.d(units) * unit_price),
+        }
+    unit_price = {
+        "page": money.d(pricing.ocr_per_page),
+        "char": money.d(pricing.tts_per_1k_chars) / money.d(1000),
+        "second": money.d(pricing.asr_per_second),
+    }.get(unit_kind, money.ZERO)
+    cost = cost_yuan(kind, units, pricing)
     return {
         "unit_kind": unit_kind,
-        "units": round(units, 2),
-        "unit_price": round({"page": pricing.ocr_per_page,
-                             "char": pricing.tts_per_1k_chars / 1000.0,
-                             "second": pricing.asr_per_second}.get(unit_kind, 0.0), 8),
-        "cost_yuan": round(cost_yuan(kind, units, pricing), 6),
+        "units": round(float(units), 3),
+        "unit_price": money.num(unit_price),
+        "unit_price_str": money.fmt9(unit_price),
+        "cost_yuan": money.num(cost),
+        "cost_yuan_str": money.fmt9(cost),
     }
 
 

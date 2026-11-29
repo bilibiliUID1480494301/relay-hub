@@ -35,13 +35,13 @@ def test_units_come_from_response_not_guesswork() -> None:
 
 def test_pricing_and_quota_conversion() -> None:
     pricing = tools_api.ToolPricing()
-    # OCR：1.5 元/千页 → 10 页 0.015 元
-    assert round(tools_api.cost_yuan("ocr", 10, pricing), 6) == 0.015
+    # OCR：1.5 元/千页 → 10 页 0.015 元（Decimal，9 位小数）
+    assert tools_api.cost_yuan("ocr", 10, pricing) == tools_api.money.q9("0.015")
     # TTS：3 元/万字符 → 1000 字符 0.3 元
-    assert round(tools_api.cost_yuan("tts", 1000, pricing), 6) == 0.3
+    assert tools_api.cost_yuan("tts", 1000, pricing) == tools_api.money.q9("0.3")
     # ASR：0.78 元/小时 → 3600 秒 0.78 元（这里配置是 0.78/3600 ≈ 0.000217）
     # 0.00022 元/秒 × 3600 = 0.792 元/小时（上游刊例 0.78，留一点余量便于对账）
-    assert tools_api.cost_yuan("asr", 3600, pricing) == pytest.approx(0.79, rel=0.02)
+    assert tools_api.cost_yuan("asr", 3600, pricing) == tools_api.money.q9("0.792")
     # 折算额度：1 元 = 1000 额度单位；不足 1 单位按 1 记（不能出现 0 元调用）
     assert tools_api.quota_units("ocr", 10, pricing) == 15
     assert tools_api.quota_units("ocr", 0, pricing) == 0
@@ -51,7 +51,10 @@ def test_pricing_and_quota_conversion() -> None:
 def test_record_fields_carry_native_units() -> None:
     fields = tools_api.record_fields("ocr", "page", 2, tools_api.ToolPricing())
     assert fields["unit_kind"] == "page" and fields["units"] == 2
-    assert fields["cost_yuan"] == pytest.approx(0.003, rel=1e-3)
+    assert fields["cost_yuan"] == 0.003
+    # 逐笔对账要固定 9 位：JSON 浮点会把尾零吃掉
+    assert fields["cost_yuan_str"] == "0.003000000"
+    assert len(fields["cost_yuan_str"].split(".")[1]) == 9
 
 
 def test_config_roundtrip(tmp_path: Path) -> None:
@@ -174,3 +177,32 @@ def test_tools_disabled_looks_like_404(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         paths.tools_path = originals
+
+
+def test_openai_audio_paths_are_configurable() -> None:
+    """上游是 new-api 时，ASR/TTS 走 /v1/audio/*（模型名如 deepseek-asr）。"""
+    cfg = tools_api.ToolsConfig(enabled=True, base_url="https://hub.example",
+                                paths=tools_api.OPENAI_AUDIO_PATHS)
+    assert tools_api.upstream_path("asr", cfg) == "/v1/audio/transcriptions"
+    assert tools_api.upstream_path("tts", cfg) == "/v1/audio/speech"
+    # 不配时保持 DeepSeek 原生态
+    assert tools_api.upstream_path("asr") == "/v1/tools/asr"
+
+
+def test_asr_falls_back_to_token_usage() -> None:
+    """new-api 把音频折成 token 上报：1 token = 1 额度单位，与对话账本可直接相加。"""
+    unit_kind, units = tools_api.units_for("asr", {}, {"text": "hi", "usage": {"total_tokens": 1234}})
+    assert (unit_kind, units) == ("token", 1234.0)
+    assert tools_api.quota_units("asr", units, tools_api.ToolPricing(), unit_kind) == 1234
+    fields = tools_api.record_fields("asr", unit_kind, units, tools_api.ToolPricing())
+    assert fields["unit_kind"] == "token"
+    assert fields["cost_yuan_str"] == "1.234000000"
+
+
+def test_quota_rounding_matches_newapi_convention() -> None:
+    """整数账本 + half-up 取整 + 非零结果最少 1（new-api 的做法）。"""
+    pricing = tools_api.ToolPricing(quota_per_yuan=1_000_000)  # 放大便于观察取整
+    # 0.0003 元 × 1e6 = 300
+    assert tools_api.quota_units("tts", 1, pricing) == 300
+    # 极小金额仍然记 1，不出现 0 元调用
+    assert tools_api.quota_units("tts", 0.0001, tools_api.ToolPricing()) == 1

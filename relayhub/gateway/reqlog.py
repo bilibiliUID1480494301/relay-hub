@@ -164,6 +164,8 @@ def record(
     cache_creation: int = 0,
     cost: int = 0,
     upstream_cost: int = 0,
+    cost_yuan_str: str = "",
+    upstream_cost_yuan_str: str = "",
     request_id: str = "",
     ip: str = "",
     # 客户端身份（协议解出 / body 块兜底）。元数据，仍不含内容；
@@ -217,6 +219,13 @@ def record(
         entry["cost"] = int(cost)  # 用户面板计费扣点（-1 = 扣费时余额已尽）
     if upstream_cost:
         entry["upstream_cost"] = int(upstream_cost)
+    # 金额原值：固定 9 位小数字符串，逐笔对账用（JSON 浮点会吃掉尾零）
+    if cost_yuan_str:
+        entry["cost_yuan"] = round(float(cost_yuan_str), 9)
+        entry["cost_yuan_str"] = cost_yuan_str
+    if upstream_cost_yuan_str:
+        entry["upstream_cost_yuan"] = round(float(upstream_cost_yuan_str), 9)
+        entry["upstream_cost_yuan_str"] = upstream_cost_yuan_str
     if reason:
         entry["reason"] = str(reason)[:120]
     if tool_search or tool_fetch or tool_image:

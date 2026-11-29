@@ -20,6 +20,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import money
 from . import secretbox
 from typing import Callable, Sequence
 
@@ -298,6 +299,30 @@ class UpstreamKey:
         if base <= 0:
             return 0
         return max(1, math.ceil(base * self.cost_multiplier * self.peak_multiplier_at(ts)))
+
+    def upstream_cost_yuan(self, tokens_in: int, tokens_out: int,
+                           ts: float | None = None, cache_read: int = 0) -> "money.Decimal":
+        """按牌价算出的成本（元），精确到 9 位小数。
+
+        与 `cost()` 的区别：`cost()` 是**扣额度的整数单位**（向上取整，宁多勿少）；
+        这里给的是**钱的原始值**，用于逐笔对账——取整之后就无法还原真实成本。
+        """
+        if (
+            not self.price_in_per_1k
+            and not self.price_out_per_1k
+            and not self.price_cache_read_per_1k
+        ):
+            return money.ZERO
+        in_mult, out_mult = self.long_context_multipliers(tokens_in)
+        cached = max(0, min(int(cache_read or 0), int(tokens_in or 0)))
+        fresh_in = max(0, int(tokens_in or 0) - cached)
+        cache_price = self.price_cache_read_per_1k or self.price_in_per_1k
+        base = (
+            money.d(fresh_in) / money.d(1000) * money.d(self.price_in_per_1k) * money.d(in_mult)
+            + money.d(cached) / money.d(1000) * money.d(cache_price) * money.d(in_mult)
+            + money.d(tokens_out) / money.d(1000) * money.d(self.price_out_per_1k) * money.d(out_mult)
+        )
+        return money.q9(base * money.d(self.cost_multiplier) * money.d(self.peak_multiplier_at(ts)))
 
     # -- 序列化 ----------------------------------------------------------
 

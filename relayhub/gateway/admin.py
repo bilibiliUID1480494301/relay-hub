@@ -42,6 +42,7 @@ from . import timerules as timerules_module
 from . import mailer as mailer_module
 from . import guard as guard_module
 from . import peer as peer_module
+from . import alerts as alerts_module
 from . import tools_api as tools_module
 from . import wallpaper as wallpaper_module
 from . import tokens as token_module
@@ -711,6 +712,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/api/peers": self._peer_state,
             "/api/guard": self._guard_state,
             "/api/tools": self._tools_state,
+            "/api/alerts": self._alerts_state,
             "/api/policy": lambda: self.server.policy.state(),
             "/api/features": lambda: features_module.load(paths.features_path()),
             "/api/providers": providers_module.catalog,
@@ -889,6 +891,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             self._update_settings()
             return
+        if parts == ["api", "alerts"]:
+            if method != "POST":
+                self._error(405, "预警配置：GET 查看 / POST 保存")
+                return
+            self._update_alerts()
+            return
+
         if parts == ["api", "tools"]:
             if method != "POST":
                 self._error(405, "tools 配置：GET 查看 / POST 保存")
@@ -2358,6 +2367,31 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ---- 请求安全检测（默认关闭）----
 
     # ---- OCR / TTS / ASR / Files（原生单位计价）----
+
+    # ---- 余额预警推送（WebSocket /ws/notify）----
+
+    def _alerts_state(self) -> None:
+        cfg = alerts_module.load(paths.alerts_path())
+        self._send_json(200, alerts_module.public(cfg))
+
+    def _update_alerts(self) -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        old = alerts_module.load(paths.alerts_path())
+        cfg = alerts_module.AlertsConfig(
+            enabled=bool(body.get("enabled")),
+            low_ratio=float(body.get("low_ratio") or old.low_ratio),
+            critical_ratio=float(body.get("critical_ratio") or old.critical_ratio),
+            min_interval=float(body.get("min_interval") or old.min_interval),
+        )
+        if cfg.critical_ratio >= cfg.low_ratio:
+            self._error(400, "critical_ratio 必须小于 low_ratio，否则低额度提醒永远不触发")
+            return
+        alerts_module.save(paths.alerts_path(), cfg)
+        audit_module.record("alerts.save", path=paths.audit_path(),
+                            enabled=cfg.enabled, low=cfg.low_ratio, critical=cfg.critical_ratio)
+        self._send_json(200, alerts_module.public(cfg))
 
     def _tools_state(self) -> None:
         cfg = tools_module.load(paths.tools_path())

@@ -225,3 +225,8 @@ def guard_path() -> Path:
 def tools_path() -> Path:
     """OCR / TTS / ASR / Files 的配置与计价（默认不存在 = 关闭）。"""
     return relayhub_home() / "tools.json"
+
+
+def alerts_path() -> Path:
+    """余额/额度预警推送配置（默认关闭）。"""
+    return relayhub_home() / "alerts.json"

@@ -35,6 +35,9 @@ from .. import __version__ as relayhub_version
 from . import audit as audit_module
 from . import mailer as mailer_module
 from . import guard as guard_module
+from . import alerts as alerts_module
+from . import ws as ws_module
+from . import money
 from . import inproc
 from . import peer as peer_module
 from . import tools_api as tools_module
@@ -2225,6 +2228,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         cache_creation: int = 0,
         cost: int = 0,
         upstream_cost: int = 0,
+        cost_yuan_str: str = "",
+        upstream_cost_yuan_str: str = "",
         channel: str = "",
         reason: str = "",
         tool_search: int = 0,
@@ -2285,6 +2290,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             cache_creation=cache_creation,
             cost=cost,
             upstream_cost=upstream_cost,
+            cost_yuan_str=cost_yuan_str,
+            upstream_cost_yuan_str=upstream_cost_yuan_str,
             request_id=request_id,
             ip=ip,
             ident_user=ident.get("user", ""),
@@ -3062,6 +3069,30 @@ class RelayHandler(BaseHTTPRequestHandler):
         return False, None
 
 
+    def _maybe_alert(self, identity: DownstreamToken) -> None:
+        """额度跨阈值时推一条预警。只读状态，不改变任何计费结果。"""
+        try:
+            cfg = alerts_module.load(paths.alerts_path())
+            if not cfg.enabled:
+                return
+            quota = int(identity.quota_tokens or 0)
+            if quota <= 0:
+                return
+            used = int(identity.usage.tokens_in) + int(identity.usage.tokens_out)
+            remaining = max(0, quota - used)
+            level = alerts_module.level_for(remaining, quota, cfg)
+            if not level:
+                return
+            if not alerts_module.HUB.throttle(identity.name, level, cfg.min_interval):
+                return
+            alerts_module.HUB.publish(
+                {"type": "quota_" + level, "token": identity.name,
+                 "remaining": remaining, "quota": quota},
+                token_name=identity.name,
+            )
+        except Exception:  # noqa: BLE001 - 预警失败不该影响请求
+            return
+
     def _record(
         self, identity: DownstreamToken | None, ok: bool, tokens_in: int = 0, tokens_out: int = 0
     ) -> None:
@@ -3080,6 +3111,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         token_store = self.tokens
         if token_store is None:
             return
+        self._maybe_alert(identity)
         try:
             token_store.report(identity, ok, tokens_in, tokens_out)
         except OSError as exc:
@@ -3236,6 +3268,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path != "/":
             path = path.rstrip("/")
+        if path == "/v1/tools/tts/ws":
+            self._tts_ws()
+            return
+        if path == "/ws/notify":
+            self._ws_notify()
+            return
         if path == "/panel/wallpaper":
             self._panel_wallpaper_json()
             return
@@ -3517,6 +3555,158 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._error(500, f"中转站内部错误：{type(exc).__name__}: {exc}", "api_error", dialect)
             except OSError:
                 pass
+
+    def _tts_ws(self) -> None:
+        """TTS 的 WebSocket 流式转发（可选依赖）。
+
+        为什么单独一条路径：整段合成走 `POST /v1/tools/tts` 就够；WS 是给
+        "边生成边朗读"准备的，需要持续的音频帧回推。
+
+        依赖策略：WS **客户端**用 `websockets`（可选），没装时返回 501 并说明
+        装法——服务端的 WS 推送是自己实现的，不需要这个包。
+        """
+        from urllib.parse import urlsplit
+
+        cfg = tools_module.load(paths.tools_path())
+        if not cfg.enabled or "tts" not in cfg.kinds:
+            self._error(404, "未知路径 " + self.path.split("?")[0], "not_found_error")
+            return
+        try:
+            from websockets.sync.client import connect as ws_connect  # type: ignore
+        except ImportError:
+            self._error(
+                501,
+                "TTS 流式需要可选依赖：pip install hubrelay[tts-ws]（或 pip install websockets）",
+                "api_error",
+            )
+            return
+
+        authorized, identity = self._authenticate("openai")
+        if not authorized:
+            return
+
+        parts = urlsplit(cfg.base_url)
+        scheme = "wss" if parts.scheme == "https" else "ws"
+        upstream_url = f"{scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "") \
+            + tools_module.upstream_path("tts", cfg)
+        try:
+            upstream = ws_connect(upstream_url, additional_headers={
+                "Authorization": "Bearer " + cfg.api_key,
+            }, open_timeout=15, close_timeout=5)
+        except Exception as exc:  # noqa: BLE001 - 连不上上游就明确告诉客户端
+            self._error(502, "上游 WebSocket 连接失败：" + str(exc)[:120], "api_error")
+            return
+
+        try:
+            self.connection.sendall((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: " + ws_module.accept_key(
+                    str(self.headers.get("Sec-WebSocket-Key") or "")) + "\r\n\r\n"
+            ).encode("ascii"))
+        except OSError:
+            upstream.close()
+            return
+
+        conn = ws_module.Conn(self.rfile.read, self.wfile.write)
+        try:
+            for opcode, payload in conn.messages():
+                if opcode == ws_module.OP_TEXT:
+                    upstream.send(payload.decode("utf-8", "replace"))
+                else:
+                    upstream.send(payload)
+                # 把上游已有的音频帧立刻回推（非阻塞）
+                while True:
+                    try:
+                        frame = upstream.recv(timeout=0)
+                    except TimeoutError:
+                        break
+                    except Exception:  # noqa: BLE001
+                        break
+                    if isinstance(frame, bytes):
+                        conn.send_binary(frame)
+                    else:
+                        conn.send_text(str(frame))
+        except (OSError, ws_module.WsError):
+            pass
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            conn.close()
+
+    def _ws_notify(self) -> None:
+        """余额预警推送（服务端 WebSocket）。
+
+        浏览器无法给 WS 请求加自定义头，所以令牌走查询串 `?token=`。
+        连接建立后先发一份快照（`hello`），之后只在额度跨阈值时推事件。
+        离线不排队：重连拿快照就是当前值，迟到的预警只会造成噪音。
+        """
+        from urllib.parse import parse_qs, urlsplit
+
+        cfg = alerts_module.load(paths.alerts_path())
+        if not cfg.enabled:
+            self._error(404, "未知路径 " + self.path.split("?")[0], "not_found_error")
+            return
+
+        supplied = ""
+        query = parse_qs(urlsplit(self.path).query)
+        if query.get("token"):
+            supplied = str(query["token"][0])
+        else:
+            auth = str(self.headers.get("Authorization") or "")
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+
+        name, remaining, quota = "", 0, 0
+        identity = None
+        if self.tokens is not None and supplied:
+            try:
+                identity = self.tokens.find(supplied)
+            except AttributeError:
+                identity = None
+        if identity is not None:
+            name = identity.name
+            quota = int(identity.quota_tokens or 0)
+            used = int(identity.usage.tokens_in) + int(identity.usage.tokens_out)
+            remaining = max(0, quota - used) if quota > 0 else -1
+        elif self.api_key and supplied and hmac.compare_digest(supplied, self.api_key):
+            name, remaining, quota = "master", -1, 0
+        else:
+            self._error(401, "未授权的推送订阅", "authentication_error")
+            return
+
+        sock = self.connection
+        try:
+            sock.sendall((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: " + ws_module.accept_key(
+                    str(self.headers.get("Sec-WebSocket-Key") or "")) + "\r\n\r\n"
+            ).encode("ascii"))
+        except OSError:
+            return
+
+        conn = ws_module.Conn(self.rfile.read, self.wfile.write)
+
+        def push(event: dict) -> None:
+            import json as _json
+            conn.send_text(_json.dumps(event, ensure_ascii=False))
+
+        push({"type": "hello", "token": name, "remaining": remaining, "quota": quota})
+        sub = alerts_module.Subscriber(token_name=name, send=push,
+                                       user_id=getattr(identity, "user_id", "") or "")
+        alerts_module.HUB.subscribe(sub)
+        try:
+            for opcode, payload in conn.messages():
+                if opcode == ws_module.OP_TEXT and payload.strip() in (b"ping", b"{\"type\":\"ping\"}"):
+                    push({"type": "pong"})
+        except (OSError, ws_module.WsError):
+            pass
+        finally:
+            alerts_module.HUB.unsubscribe(sub)
+            conn.close()
 
     def _panel_wallpaper_json(self) -> None:
         """给面板自己的代理端点：返回 {url}，不含任何凭据。"""
@@ -4228,8 +4418,12 @@ class RelayHandler(BaseHTTPRequestHandler):
             # 内部仍会 loopback 调本站公开接口，令牌/额度/限流照常生效。
             self._peer_forward()
             return
-        tools_kind = {"/v1/tools/ocr": "ocr", "/v1/tools/tts": "tts",
-                      "/v1/tools/asr": "asr", "/files": "files"}.get(path)
+        tools_kind = {
+            "/v1/tools/ocr": "ocr", "/v1/tools/tts": "tts", "/v1/tools/asr": "asr",
+            # OpenAI 兼容形态（new-api 把 ASR/TTS 当模型卖时走这两条）
+            "/v1/audio/transcriptions": "asr", "/v1/audio/speech": "tts",
+            "/files": "files",
+        }.get(path)
         if tools_kind:
             self._tools_proxy(tools_kind)
             return
@@ -4741,7 +4935,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         scheme = "https" if parts.scheme == "https" else "http"
         host = parts.hostname or "127.0.0.1"
         port = parts.port or (443 if scheme == "https" else 80)
-        target = (parts.path.rstrip("/") if parts.path else "") + tools_module.upstream_path(kind)
+        target = (parts.path.rstrip("/") if parts.path else "") + tools_module.upstream_path(kind, cfg)
         headers = {
             "Content-Type": self.headers.get("Content-Type") or "application/json",
             "Authorization": "Bearer " + cfg.api_key,
@@ -4784,7 +4978,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         response_json = None
 
             unit_kind, units = tools_module.units_for(kind, request_json, response_json)
-            charge = tools_module.quota_units(kind, units, cfg.pricing)
+            charge = tools_module.quota_units(kind, units, cfg.pricing, unit_kind)
             self._record(identity, upstream.status == 200, charge, 0)
             fields = tools_module.record_fields(kind, unit_kind, units, cfg.pricing)
             audit_module.record("tools.call", path=paths.audit_path(), kind=kind,
@@ -5075,6 +5269,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 outcome.key.upstream_cost(tokens_in, tokens_out, ts=started, cache_read=cache_read)
                 if getattr(outcome, "key", None) else 0
             )
+            up_yuan = money.fmt9(
+                outcome.key.upstream_cost_yuan(tokens_in, tokens_out, ts=started,
+                                               cache_read=cache_read)
+            ) if getattr(outcome, "key", None) else ""
             self._record(identity, ok, tokens_in, tokens_out)
             tool_search, tool_fetch, tool_image = getattr(usage, "tool_usage", (0, 0, 0))
             self._log_request(
@@ -5083,6 +5281,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 tokens_in=tokens_in, tokens_out=tokens_out,
                 cache_read=cache_read, cache_creation=cache_creation,
                 cost=cost, upstream_cost=up_cost, channel=outcome.label,
+                upstream_cost_yuan_str=up_yuan,
                 reason="" if ok else "stream interrupted",
                 tool_search=tool_search, tool_fetch=tool_fetch, tool_image=tool_image,
             )
@@ -5117,6 +5316,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             outcome.key.upstream_cost(tokens_in, tokens_out, ts=started, cache_read=cache_read)
             if getattr(outcome, "key", None) else 0
         )
+        up_yuan = money.fmt9(
+            outcome.key.upstream_cost_yuan(tokens_in, tokens_out, ts=started,
+                                           cache_read=cache_read)
+        ) if getattr(outcome, "key", None) else ""
         self._record(identity, True, tokens_in, tokens_out)
         if cache_key:
             self.response_cache.put(cache_key, outcome.message)
