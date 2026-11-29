@@ -2423,6 +2423,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         (re.compile(r"^/v1beta/models/[A-Za-z0-9._-]{1,80}:(generateContent|streamGenerateContent)$"), "gemini"),
     )
     _PEER_FORWARD_MAX_BODY = 2 * 1024 * 1024
+    # 对话请求体上限：base64 图片/文档很容易上百 MB，一次性读进内存会 OOM。
+    # 真有大文件需求走 /v1/tools/ocr 或 /files（那边是流式转发，不整体入内存）。
+    _CHAT_MAX_BODY = 64 * 1024 * 1024
 
     @staticmethod
     def _peer_usage(tail: bytes, raw_body: bytes, out_bytes: int) -> tuple[int, int]:
@@ -3136,6 +3139,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             self._error(400, "Content-Length 非法", dialect=dialect)
+            return None
+        if length > self._CHAT_MAX_BODY:
+            self._error(413, f"请求体过大（上限 {self._CHAT_MAX_BODY // 2**20} MiB）；"
+                             "大文件请走 /v1/tools/ocr 或 /files 上传",
+                        dialect=dialect)
             return None
         raw = self._read_body_bytes(length)
         # 直通要用原始字节：json 往返会重排键、丢未知字段，站间透传没必要受这个损失

@@ -277,3 +277,39 @@ def test_streaming_thinking_precedes_text() -> None:
                       if n == "content_block_delta" and p["delta"]["type"] == "text_delta")
     assert first_think < first_text
     assert events[first_text][1]["index"] == 1
+
+
+def test_base64_document_reaches_upstream(tool_upstream: str) -> None:
+    """OCR 的常见形态：把 PDF base64 塞进 image_url 走 chat。
+
+    网关不该改写这类请求——base64 被重编码会破坏 MIME 前缀与内容。
+    """
+    from relayhub.gateway.pool import PROTOCOL_OPENAI_CHAT, KeyPool, UpstreamKey
+    from relayhub.gateway.router import KeyPoolRouter
+    from tests.support import gateway_for
+
+    _ToolUpstream.calls.clear()
+    key = UpstreamKey(key_id="t2", label="ocr-chat", base_url=tool_upstream, api_key="k",
+                      protocol=PROTOCOL_OPENAI_CHAT, models=("deepseek-ocr",),
+                      model_windows={"deepseek-ocr": 10 ** 7})
+    data_uri = "data:application/pdf;base64,JVBERi0xLjQK"
+    with gateway_for(KeyPoolRouter(KeyPool([key])), "k") as base:
+        import urllib.request
+        body = json.dumps({
+            "model": "deepseek-ocr", "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ]}],
+        }).encode()
+        request = urllib.request.Request(f"{base}/v1/chat/completions", data=body, method="POST")
+        request.add_header("Content-Type", "application/json")
+        request.add_header("x-api-key", "k")
+        try:
+            urllib.request.urlopen(request, timeout=15).read()
+        except Exception:  # noqa: BLE001 - 假上游回的是 chat 结构，够验证转发即可
+            pass
+
+    assert _ToolUpstream.calls, "上游没被调用"
+    sent = json.dumps(_ToolUpstream.calls[0], ensure_ascii=False)
+    assert data_uri in sent, "base64 文档在转发时被改写或丢弃"
+    assert _ToolUpstream.calls[0]["model"] == "deepseek-ocr"

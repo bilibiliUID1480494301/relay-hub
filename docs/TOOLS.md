@@ -230,3 +230,54 @@ new-api 的做法：内部账本是**整数 quota**，`QuotaPerUnit = 500000`（
 差异只有一处：本站额外保留**9 位小数的金额原值**（`cost_yuan_str`），
 new-api 只有整数 quota。要逐笔对账时这一列是必要的——整数 quota 取整后
 无法还原真实成本。
+
+## 中转站的三种形态（实测教程对过一遍）
+
+国内中转站把 OCR / TTS / ASR 包装成**模型名**卖，三种形态的路径与字段都不完全一样。
+下面是"对端怎么调"与"本站怎么接"的对照。
+
+### TTS：`POST /v1/audio/speech`
+
+```bash
+curl http://127.0.0.1:8799/v1/audio/speech   -H "Authorization: Bearer <本站令牌>"   -H "Content-Type: application/json"   -d '{"model":"deepseek-tts","input":"要合成的文字","voice":"stella","format":"wav"}'
+```
+
+| 字段 | 说明 |
+|---|---|
+| `input` | **OpenAI 用这个**；DeepSeek 原生用 `text`。两个都认，否则计费字符数为 0 |
+| `voice` | `stella`（默认）/ `tide` |
+| `format` | `wav` / `pcm` |
+
+响应是音频二进制本体，代理层边收边发，不解析、不转码。
+
+### ASR：`POST /v1/audio/transcriptions`
+
+```bash
+curl http://127.0.0.1:8799/v1/audio/transcriptions   -H "Authorization: Bearer <本站令牌>"   -F file=@录音.wav -F model=deepseek-asr
+```
+
+响应 `{"text":"...","duration":2.4,...}`。计费按秒：优先 `duration_ms`，
+其次 `duration`（秒），都没有再看 `usage.total_tokens`。
+
+### OCR：走 `POST /v1/chat/completions`
+
+```bash
+B64=$(base64 -w0 文件.pdf)
+curl http://127.0.0.1:8799/v1/chat/completions   -H "Authorization: Bearer <本站令牌>" -H "Content-Type: application/json"   -d '{"model":"deepseek-ocr","messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:application/pdf;base64,'"$B64"'"}}]}]}'
+```
+
+文本在 `choices[0].message.content`，带 `<<<PAGE n>>>` 分页标记。
+
+本站对这一形态**原样转发**（测试守住了 base64 与 MIME 前缀不被改写），
+计费走上游返回的 token usage，与对话账本一致。
+
+### 三条容易踩的坑
+
+1. **`input` vs `text`**：TTS 只认 `text` 会让 OpenAI 形态的请求计费为 0，
+   而且不报错——账单上只表现为"这一天 TTS 用量异常低"。
+2. **base64 体积**：100 MB 的 PDF 经 base64 变成约 133 MB 的 JSON。
+   本站对对话请求体设了 **64 MiB 上限**，超过直接 413 并提示改走 `/v1/tools/ocr`
+   或 `/files`（那两条是流式转发，不整体入内存）。
+3. **MIME 前缀必须写对**：`data:application/pdf;base64,` 与 `data:image/png;base64,`
+   不能混用，否则上游可能按图片解码失败。

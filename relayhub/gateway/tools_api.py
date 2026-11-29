@@ -138,8 +138,17 @@ def upstream_path(kind: str, cfg: "ToolsConfig | None" = None) -> str:
 
 
 def tts_chars(payload: dict[str, Any]) -> int:
-    """TTS 按"计费字符"算：汉字 2、其他 1（与上游口径一致）。"""
-    text = str(payload.get("text") or "")
+    """TTS 按"计费字符"算：汉字 2、其他 1（与上游口径一致）。
+
+    两个字段都要认：DeepSeek 原生用 `text`，OpenAI `/audio/speech` 用 `input`。
+    只认 `text` 会让走 OpenAI 形态的请求计费为 0——一句话不扣钱，
+    而且不报错，账单上完全看不出来。
+    """
+    text = payload.get("text")
+    if not isinstance(text, str) or not text:
+        text = payload.get("input")
+    if not isinstance(text, str):
+        text = ""
     return sum(2 if "\u4e00" <= ch <= "\u9fff" else 1 for ch in text)
 
 

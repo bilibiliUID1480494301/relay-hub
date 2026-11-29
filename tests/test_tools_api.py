@@ -206,3 +206,18 @@ def test_quota_rounding_matches_newapi_convention() -> None:
     assert tools_api.quota_units("tts", 1, pricing) == 300
     # 极小金额仍然记 1，不出现 0 元调用
     assert tools_api.quota_units("tts", 0.0001, tools_api.ToolPricing()) == 1
+
+
+def test_tts_accepts_openai_input_field() -> None:
+    """OpenAI /audio/speech 用 input，DeepSeek 原生用 text——只认一个会漏计费。"""
+    assert tools_api.tts_chars({"input": "你好"}) == 4
+    assert tools_api.tts_chars({"text": "你好"}) == 4
+    assert tools_api.tts_chars({"text": "", "input": "ab"}) == 2
+    assert tools_api.tts_chars({"model": "deepseek-tts"}) == 0
+
+
+def test_asr_duration_in_seconds_is_accepted() -> None:
+    """OpenAI 形态的转写响应给的是秒（duration），不是毫秒。"""
+    assert tools_api.units_for("asr", {}, {"text": "hi", "duration": 2.4}) == ("second", 2.4)
+    # 毫秒优先（更精确）
+    assert tools_api.units_for("asr", {}, {"duration_ms": 2400, "duration": 2.4}) == ("second", 2.4)
