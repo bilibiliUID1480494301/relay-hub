@@ -35,7 +35,7 @@
 GET /v1/_peer/info     站点名、版本、能力、模型数
 GET /v1/_peer/balance  可用额度（-1 = 未知）
 GET /v1/_peer/pricing  每模型单价（元/百万 token，含峰谷倍率）
-Authorization: Bearer <对方给我的配对令牌>
+Authorization: Bearer <对方提供的配对令牌>
 ```
 
 未配置任何 peer 时，这三个路径与 404 等价。
@@ -114,7 +114,7 @@ Gemini 的模型名编码在路径里，所以不能像其它三种映射成固�
   "label": "lab 直通",
   "protocol": "relayhub-passthrough",
   "base_url": "https://lab.example.com",
-  "api_key": "对方给我的 rhp_ 配对令牌",
+  "api_key": "对方提供的 rhp_ 配对令牌",
   "models": ["deepseek-v4-flash"]
 }
 ```
@@ -155,7 +155,7 @@ Gemini 的模型名编码在路径里，所以不能像其它三种映射成固�
   "label": "朋友站",
   "protocol": "openai-chat",
   "base_url": "https://friend.example.com",
-  "api_key": "对方给我的 rht_ 令牌",
+  "api_key": "对方提供的 rht_ 令牌",
   "models": ["deepseek-v4-flash"]
 }
 ```

@@ -758,6 +758,7 @@ relayhub.gateway serve --pool %LOCALAPPDATA%/relay-hub/pool.json --api-key my-ma
 |------|------|
 | [docs/PERF.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PERF.md) | 性能：本机基线、串行化点根因、与同类网关对比的正确做法 |
 | [docs/API.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/API.md) | Python API 完整函数列表（建站 / 客户端 / E2E / 渠道池 / 令牌 / 用户与额度） |
+| [docs/STYLE.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/STYLE.md) | 文档写作约定：语气、事实、结构（不用第一人称） |
 | [docs/PROTOCOL-ROADMAP.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PROTOCOL-ROADMAP.md) | 协议路线图：已支持/计划中的上游协议与兼容性说明 |
 | [docs/SECURITY.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/SECURITY.md) | 请求安全检测（默认关）：正则规则、轻量模型判定、误伤与直通边界 |
 | [docs/PEER.md](https://github.com/bilibiliUID1480494301/relay-hub/blob/main/docs/PEER.md) | 站间协作：配对、取余额/价格（带 advisory 警告）、字节直通与其滥用面 |

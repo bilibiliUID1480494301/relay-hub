@@ -1,6 +1,6 @@
 # 性能基线与对比方法
 
-## 我们自己的基线（Windows 10 / i7 / Python 3.11，演示池，不走网络上游）
+## 基线（Windows 10 / i7 / Python 3.11，演示池，不走网络上游）
 
 ```
 python scripts/bench.py --threads 16 --requests 40

@@ -88,6 +88,16 @@ def main(argv: list[str]) -> int:
             if not (ROOT / ref).exists():
                 problems.append(f"{name}: 文件不存在 → {ref}")
 
+    # 语气检查：文档不写第一人称、不暴露作者身份（见 docs/STYLE.md）
+    banned = ("我（AI）", "我认为", "我以为", "我没有", "我建议", "我们", "我测", "我跑")
+    for name, text in sorted(docs.items()):
+        if name == "STYLE.md":   # 这份文件要列举反例，豁免
+            continue
+        for word in banned:
+            if word in text:
+                line = next((ln.strip()[:60] for ln in text.splitlines() if word in ln), "")
+                problems.append(f"{name}: 出现第一人称「{word}」→ {line}")
+
     # 文档目录里每个文件都该在 README 的索引里出现
     index = docs.get("README.md", "")
     for path in sorted((ROOT / "docs").glob("*.md")):

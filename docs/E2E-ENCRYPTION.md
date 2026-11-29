@@ -12,7 +12,7 @@ untrusted**, so transport must be end-to-end encrypted — TLS at a reverse
 proxy is deployment-dependent and does not cover plain-LAN HTTP.
 
 当前插件与中转站之间是 HTTP + bearer token。局域网上抓包即可看到全部模型
-流量并重放令牌。我们的威胁模型是**本地环境默认不可信**，所以传输必须端到
+流量并重放令牌。威胁模型是**本地环境默认不可信**，所以传输必须端到
 端加密——反代上的 TLS 依赖部署形态，覆盖不了纯局域网 HTTP。
 
 ## Design / 设计
