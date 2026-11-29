@@ -753,7 +753,10 @@ def test_response_cache_hit_and_key_discipline(tmp_path: Path) -> None:
     thread.start()
     try:
         probe = conformance.Probe(server.base_url, API_KEY)
-        body = {"model": "glm-5.2", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+        # 显式 temperature=0 才进缓存：缺省值由供应商决定（OpenAI 默认 1.0），
+        # 缓存它等于把"每次不一样"变成"永远一样"
+        body = {"model": "glm-5.2", "max_tokens": 64, "temperature": 0,
+                "messages": [{"role": "user", "content": "hi"}]}
         r1 = probe.post("/v1/messages", body)[0]
         r2 = probe.post("/v1/messages", body)[0]
         assert r1.status == 200 and r2.status == 200

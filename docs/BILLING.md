@@ -104,3 +104,36 @@ Authorization: Bearer <你的下游令牌>
 - 默认关闭；数据面**每请求读取**该文件，改完下一请求生效，无需重启。
 - 管理面：`GET /api/features` 读、`POST /api/features {"billing_enabled": true}` 写（写后记审计 `features.update`）。
 - 新增开关时在 `relayhub/gateway/features.py` 的 `DEFAULTS` 登记即可（`load()` 自动补默认）。
+
+## 应答缓存的口径
+
+命中缓存时**不上游、不计费**（缓存是省钱机制，不该再收一次钱）。
+因此"什么请求能进缓存"属于正确性问题：温度 1.2 的请求被缓存，
+用户要的随机内容就永远一样了。
+
+| 请求特征 | 是否缓存 | 理由 |
+|---|---|---|
+| `temperature <= 0.01` | 缓存 | 确定性采样，同输入同输出 |
+| 给了 `seed` | 缓存 | 同 seed 结果可复现 |
+| 未给 `temperature` | **不缓存** | 缺省由供应商决定，OpenAI 系默认 1.0 |
+| `temperature > 0.01` | **不缓存** | 本来就期望每次不同 |
+| 带 `tools` | **不缓存** | 工具调用可能有副作用（下单、发消息），命中缓存会让用户以为执行了 |
+| `n > 1` | **不缓存** | 一次要多个候选，本就期望有差异 |
+| 流式请求 | **不缓存** | 产出依赖逐事件透传，缓存收益为负 |
+
+缓存键 = 调用者身份 + 请求指纹（模型、规范化 messages、tools、temperature、
+top_p、max_tokens、stop、stream）。**不含** Authorization、IP、时间戳、
+Request-ID——它们每跳都变，进键就永远不命中。
+
+隔离：按 `user_id` / `master` / `anon` 分租户，**不跨用户共享**
+（A 付费的答案不能白给 B）。
+
+容量：进程内存态，TTL 300 秒、最多 512 条，重启清零。
+
+模式用环境变量 `RELAYHUB_CACHE_MODE` 控制：
+
+| 值 | 行为 |
+|---|---|
+| `auto`（默认） | 按上表判定 |
+| `aggressive` | 一律缓存（旧行为，仅适合纯问答且能接受重复答案） |
+| `off` | 关闭 |

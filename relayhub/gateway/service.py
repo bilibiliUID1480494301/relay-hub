@@ -4841,7 +4841,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             # 应答缓存（非流式）：命中即回缓存，不上游、不计费、不预扣（cache 是激励机制）
             pre = 0
             cache_key = None
-            if not streaming and not is_test:
+            if not streaming and not is_test and cache_eligible(body):
                 if identity is not None and identity.user_id:
                     tenant = identity.user_id
                 elif identity is not None or self.api_key:
@@ -5179,6 +5179,45 @@ def _request_fingerprint(model: str, body: dict[str, Any]) -> str:
         default=str,
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def cache_eligible(body: dict[str, Any]) -> bool:
+    """这个请求能不能进应答缓存。
+
+    `auto`（默认）：只有**确定性请求**才缓存。
+      * 显式 `temperature <= 0.01`，或给了 `seed`（同 seed 结果可复现）；
+      * 未给 `temperature` 时不缓存——缺省值由供应商决定，OpenAI 系默认 1.0，
+        缓存它等于把"每次都不一样"变成"永远一样"；
+      * 带 `tools` 时不缓存：工具调用可能有副作用（下单、发消息），
+        重复命中缓存会让用户以为执行了，其实什么都没发生；
+      * `n > 1` 不缓存：一次要多个候选，本就期望有差异。
+
+    `aggressive`：旧行为（一律缓存），只适合纯问答且能接受重复答案的场景。
+    `off`：关闭。
+
+    模式由环境变量 RELAYHUB_CACHE_MODE 控制。
+    """
+    mode = os.environ.get("RELAYHUB_CACHE_MODE", "auto").strip().lower()
+    if mode == "off":
+        return False
+    if mode == "aggressive":
+        return True
+    if body.get("tools"):
+        return False
+    try:
+        if int(body.get("n") or 1) > 1:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if body.get("seed") is not None:
+        return True
+    temperature = body.get("temperature")
+    if temperature is None:
+        return False
+    try:
+        return float(temperature) <= 0.01
+    except (TypeError, ValueError):
+        return False
 
 
 class ResponseCache:

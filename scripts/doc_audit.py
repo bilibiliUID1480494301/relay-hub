@@ -99,6 +99,15 @@ def main(argv: list[str]) -> int:
                 line = next((ln.strip()[:60] for ln in text.splitlines() if word in ln), "")
                 problems.append(f"{name}: 出现第一人称「{word}」→ {line}")
 
+    # 修辞检查：「不是 X，而是 Y」——只留 Y，读者不需要那半句
+    import re as _re
+    for name, text in sorted(docs.items()):
+        if name == "STYLE.md":
+            continue
+        for match in _re.finditer("不是[^。]{0,24}而是", text):
+            lineno = text[:match.start()].count(chr(10)) + 1
+            problems.append(f"{name}:{lineno} 出现「不是…而是」句式 → 直接写结论")
+
     # 文档目录里每个文件都该在 README 的索引里出现
     index = docs.get("README.md", "")
     for path in sorted((ROOT / "docs").glob("*.md")):
