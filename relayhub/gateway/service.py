@@ -36,6 +36,7 @@ from . import audit as audit_module
 from . import mailer as mailer_module
 from . import guard as guard_module
 from . import alerts as alerts_module
+from . import notify as notify_module
 from . import ws as ws_module
 from . import money
 from . import inproc
@@ -3088,11 +3089,22 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return
             if not alerts_module.HUB.throttle(identity.name, level, cfg.min_interval):
                 return
-            alerts_module.HUB.publish(
-                {"type": "quota_" + level, "token": identity.name,
-                 "remaining": remaining, "quota": quota},
-                token_name=identity.name,
-            )
+            event = {"type": "quota_" + level, "token": identity.name,
+                     "remaining": remaining, "quota": quota}
+            alerts_module.HUB.publish(event, token_name=identity.name)
+            # 离线通道：WS 要求客户端在线，而额度耗尽多半发生在"没在看"的时候
+            if alerts_module.HUB.throttle(identity.name, "notify:" + level,
+                                          cfg.min_interval):
+                notify_cfg = notify_module.load(paths.notify_path())
+                if notify_cfg.enabled:
+                    # 异步发：通道最慢要 8 秒，不能把它挂在请求线程上
+                    threading.Thread(
+                        target=notify_module.dispatch,
+                        args=(notify_cfg,
+                              notify_module.render_event("quota_" + level, identity.name,
+                                                         remaining, quota)),
+                        daemon=True,
+                    ).start()
         except Exception:  # noqa: BLE001 - 预警失败不该影响请求
             return
 

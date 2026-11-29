@@ -43,6 +43,7 @@ from . import mailer as mailer_module
 from . import guard as guard_module
 from . import peer as peer_module
 from . import alerts as alerts_module
+from . import notify as notify_module
 from . import tools_api as tools_module
 from . import wallpaper as wallpaper_module
 from . import tokens as token_module
@@ -713,6 +714,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/api/guard": self._guard_state,
             "/api/tools": self._tools_state,
             "/api/alerts": self._alerts_state,
+            "/api/notify": self._notify_state,
             "/api/policy": lambda: self.server.policy.state(),
             "/api/features": lambda: features_module.load(paths.features_path()),
             "/api/providers": providers_module.catalog,
@@ -891,6 +893,20 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             self._update_settings()
             return
+        if parts == ["api", "notify"]:
+            if method != "POST":
+                self._error(405, "推送通道：GET 查看 / POST 保存")
+                return
+            self._update_notify()
+            return
+
+        if parts == ["api", "notify", "test"]:
+            if method != "POST":
+                self._error(405, "用 POST 触发一次测试推送")
+                return
+            self._test_notify()
+            return
+
         if parts == ["api", "alerts"]:
             if method != "POST":
                 self._error(405, "预警配置：GET 查看 / POST 保存")
@@ -2369,6 +2385,54 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ---- OCR / TTS / ASR / Files（原生单位计价）----
 
     # ---- 余额预警推送（WebSocket /ws/notify）----
+
+    # ---- 告警推送通道（webhook / Bark / Gotify / 邮件）----
+
+    def _notify_state(self) -> None:
+        self._send_json(200, notify_module.public(notify_module.load(paths.notify_path())))
+
+    def _update_notify(self) -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        old = notify_module.load(paths.notify_path())
+        old_by_name = {c.name: c for c in old.channels}
+        channels = []
+        for raw in (body.get("channels") or []):
+            if not isinstance(raw, dict):
+                continue
+            channel = notify_module.Channel.from_dict(raw)
+            # 密钥留空 = 不改（管理面拿到的是打码值，不能原样写回）
+            merged = dict(old_by_name[channel.name].cfg) if channel.name in old_by_name else {}
+            for key, value in channel.cfg.items():
+                if key in notify_module.SECRET_KEYS and (value is None or value == ""):
+                    continue
+                merged[key] = value
+            channel.cfg = merged
+            channels.append(channel)
+        cfg = notify_module.NotifyConfig(
+            enabled=bool(body.get("enabled")),
+            timeout=min(30.0, max(2.0, float(body.get("timeout") or old.timeout))),
+            channels=channels,
+        )
+        if cfg.enabled and not channels:
+            self._error(400, "启用推送前至少要配一个通道")
+            return
+        notify_module.save(paths.notify_path(), cfg)
+        audit_module.record("notify.save", path=paths.audit_path(),
+                            enabled=cfg.enabled, channels=[c.kind for c in channels])
+        self._send_json(200, notify_module.public(cfg))
+
+    def _test_notify(self) -> None:
+        body = self._read_json() or {}
+        cfg = notify_module.load(paths.notify_path())
+        if not cfg.channels:
+            self._error(400, "还没有配置通道")
+            return
+        event = notify_module.render_event("quota_low", "test-token", 120, 1000)
+        event["text"] = "这是一条测试推送：relay-hub 告警通道连通性检查"
+        results = notify_module.dispatch(cfg, event, only=str(body.get("kind") or ""))
+        self._send_json(200, {"results": results})
 
     def _alerts_state(self) -> None:
         cfg = alerts_module.load(paths.alerts_path())

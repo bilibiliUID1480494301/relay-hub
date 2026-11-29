@@ -230,3 +230,8 @@ def tools_path() -> Path:
 def alerts_path() -> Path:
     """余额/额度预警推送配置（默认关闭）。"""
     return relayhub_home() / "alerts.json"
+
+
+def notify_path() -> Path:
+    """告警推送通道配置（webhook / Bark / Gotify / 邮件）。"""
+    return relayhub_home() / "notify.json"
