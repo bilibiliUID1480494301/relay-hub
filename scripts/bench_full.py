@@ -53,9 +53,14 @@ def _stats(values: list[float]) -> dict[str, float]:
 
 
 def _post_once(port: int, path: str, body: bytes, headers: dict[str, str],
-               stream: bool) -> tuple[float, float]:
-    """返回 (首字节毫秒, 完成毫秒)。流式时首字节 ≈ TTFT。"""
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+               stream: bool, conn: "http.client.HTTPConnection | None" = None):
+    """返回 (首字节毫秒, 完成毫秒, 连接)。
+
+    连接由调用方按线程复用：每请求新建会在几十轮后耗尽 Windows 的 16384
+    个临时端口（`WinError 10048`），表现为 RPS 突然掉到个位数。
+    """
+    if conn is None:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     started = time.perf_counter()
     conn.request("POST", path, body=body, headers=headers)
     resp = conn.getresponse()
@@ -70,8 +75,7 @@ def _post_once(port: int, path: str, body: bytes, headers: dict[str, str],
     else:
         resp.read()
     done = (time.perf_counter() - started) * 1000
-    conn.close()
-    return (first if first is not None else done), done
+    return ((first if first is not None else done), done, conn)
 
 
 def run_load(port: int, threads: int, requests: int, *, path: str, body: bytes,
@@ -82,15 +86,22 @@ def run_load(port: int, threads: int, requests: int, *, path: str, body: bytes,
     lock = threading.Lock()
 
     def worker() -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         for _ in range(requests):
             try:
-                f, d = _post_once(port, path, body, headers, stream)
+                f, d, conn = _post_once(port, path, body, headers, stream, conn)
                 with lock:
                     ttft.append(f)
                     done.append(d)
             except Exception as exc:  # noqa: BLE001
                 with lock:
                     errors.append(f"{type(exc).__name__}: {exc}")
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        conn.close()
 
     started = time.perf_counter()
     pool = [threading.Thread(target=worker, daemon=True) for _ in range(threads)]
@@ -155,8 +166,10 @@ def bench_nonstream(threads_list: list[int], requests: int, warmup: int) -> list
     server = _serve(DemoRouter(demo_pool()), "k")
     port = server.server_address[1]
     headers = {"content-type": "application/json", "x-api-key": "k"}
+    warm = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     for _ in range(warmup):
-        _post_once(port, "/v1/messages", CHAT_BODY, headers, False)
+        _, _, warm = _post_once(port, "/v1/messages", CHAT_BODY, headers, False, warm)
+    warm.close()
     out = []
     for threads in threads_list:
         out.append(run_load(port, threads, requests, path="/v1/messages",
@@ -196,8 +209,10 @@ def bench_stream(threads: int, requests: int, warmup: int) -> dict:
         body = json.dumps({"model": "glm-5.2", "stream": True,
                            "max_tokens": 64,
                            "messages": [{"role": "user", "content": "hi"}]}).encode()
+        warm = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         for _ in range(warmup):
-            _post_once(port, "/v1/messages", body, headers, True)
+            _, _, warm = _post_once(port, "/v1/messages", body, headers, True, warm)
+        warm.close()
         result = run_load(port, threads, requests, path="/v1/messages",
                           body=body, headers=headers, stream=True)
         server.shutdown()
@@ -237,8 +252,10 @@ def bench_passthrough(threads: int, requests: int, warmup: int) -> dict:
     body = json.dumps({"model": "glm-5.2", "stream": True, "max_tokens": 64,
                        "messages": [{"role": "user", "content": "hi"}]}).encode()
     try:
+        warm = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         for _ in range(warmup):
-            _post_once(port, "/v1/messages", body, headers, True)
+            _, _, warm = _post_once(port, "/v1/messages", body, headers, True, warm)
+        warm.close()
         return run_load(port, threads, requests, path="/v1/messages",
                         body=body, headers=headers, stream=True)
     finally:
@@ -290,8 +307,10 @@ def bench_via_station(threads: int, requests: int, warmup: int, *, passthrough: 
     body = json.dumps({"model": "glm-5.2", "stream": True, "max_tokens": 64,
                        "messages": [{"role": "user", "content": "hi"}]}).encode()
     try:
+        warm = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         for _ in range(warmup):
-            _post_once(port, "/v1/messages", body, headers, True)
+            _, _, warm = _post_once(port, "/v1/messages", body, headers, True, warm)
+        warm.close()
         return run_load(port, threads, requests, path="/v1/messages",
                         body=body, headers=headers, stream=True)
     finally:

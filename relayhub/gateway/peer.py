@@ -79,6 +79,8 @@ class PeerStore:
         return raw
 
     def list(self) -> list[Peer]:
+        if not _cache_enabled():
+            return self._list_uncached()
         try:
             stat = self.path.stat()
             stamp = (stat.st_mtime_ns, stat.st_size)
@@ -130,6 +132,14 @@ class PeerStore:
 
     def touch(self, peer_id: str) -> None:
         """记 last_seen。**按分钟节流**：它只是观测数据，不值得每请求写盘。"""
+        if not _cache_enabled():
+            with self._lock:
+                data = self._read()
+                item = (data.get("peers") or {}).get(peer_id)
+                if item:
+                    item["last_seen"] = time.time()
+                    write_json_atomic(self.path, data)
+            return
         token = (str(self.path), peer_id)
         now = time.time()
         with _CACHE_LOCK:
@@ -153,6 +163,17 @@ _LIST_CACHE: dict[str, tuple[tuple[int, int], list["Peer"]]] = {}
 _TOUCH_AT: dict[tuple[str, str], float] = {}
 _CACHE_LOCK = threading.Lock()
 TOUCH_INTERVAL = 60.0
+
+
+def _cache_enabled() -> bool:
+    """A/B 用开关。默认开启；RELAYHUB_PEER_CACHE=0 退化为每请求读写。
+
+    保留它不是为了生产调参，而是为了让"缓存到底带来多少"能被复测——
+    没有开关的优化，半年后就没人能验证它是否还有效。
+    """
+    import os
+
+    return os.environ.get("RELAYHUB_PEER_CACHE", "1") != "0"
 
 
 def new_token() -> str:

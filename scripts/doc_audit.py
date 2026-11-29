@@ -89,7 +89,8 @@ def main(argv: list[str]) -> int:
                 problems.append(f"{name}: 文件不存在 → {ref}")
 
     # 语气检查：文档不写第一人称、不暴露作者身份（见 docs/STYLE.md）
-    banned = ("我（AI）", "我认为", "我以为", "我没有", "我建议", "我们", "我测", "我跑")
+    banned = ("我（AI）", "我认为", "我以为", "我没有", "我建议", "我们", "我测", "我跑",
+              "这一轮", "上一轮", "上一节", "先说结论", "刚才")
     for name, text in sorted(docs.items()):
         if name == "STYLE.md":   # 这份文件要列举反例，豁免
             continue
