@@ -648,6 +648,39 @@ class DemoRouter:
             label=channel.name, model=model, message=anthropic_message(model, text)
         )
 
+    def relay_embeddings(
+        self,
+        model: str,
+        payload: dict[str, Any],
+        trace_headers: dict[str, str] | None = None,
+    ) -> tuple[dict[str, Any], str, int]:
+        """演示池的向量端点。
+
+        真实路由有这个方法，演示池以前没有 → `/v1/embeddings` 直接 500
+        （`AttributeError`），而演示池正是新用户第一次跑起来看到的东西。
+        向量维度取 8：演示只验证形状，不需要 1536 维的水包。
+        """
+        raw = payload.get("input")
+        items = [raw] if isinstance(raw, str) else list(raw or [])
+        texts = [item if isinstance(item, str) else str(item) for item in items]
+        dim = 8
+        data = []
+        for index, text in enumerate(texts):
+            seed = sum(ord(ch) for ch in text) or 1
+            vector = [round(((seed * (i + 1)) % 97) / 97.0, 6) for i in range(dim)]
+            data.append({"object": "embedding", "index": index, "embedding": vector})
+        tokens = sum(max(1, len(text) // 4) for text in texts)
+        return (
+            {
+                "object": "list",
+                "data": data,
+                "model": model,
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+            },
+            "demo",
+            tokens,
+        )
+
 
 class TestRouter:
     """测试密钥（scope=test）专用路由：只回本地合成应答，绝不触达真实上游。

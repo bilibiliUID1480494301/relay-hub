@@ -63,17 +63,31 @@ from .tokens import (
 from .admin import is_loopback
 
 
+# 本机演示用的默认凭证。**它不是一个秘密**——写在文档里、每个安装都有。
+# 公网安全闸必须把它当"没配"，否则「无凭证拒绝上公网」形同虚设：
+# 默认值非空 → 检查通过 → 全网都知道的串成了公网入口。
+DEFAULT_LOCAL_KEY = "rh_local_dev"
+
+
+def _configured_key(api_key: str | None) -> str | None:
+    """把默认值归一成 None：只有用户真的传了别的值才算配了凭证。"""
+    if not api_key or api_key == DEFAULT_LOCAL_KEY:
+        return None
+    return api_key
+
+
 def _public_safety_error(api_key: str | None, enabled_tokens: int) -> str | None:
     """公网绑定的安全闸。返回错误文案 = 拒绝启动；None = 放行。
 
     「有凭证」的定义：master 凭证或至少一枚启用中的下游令牌。
     测试密钥也算凭证——它只能打到本地合成应答器，公网性能测试正是它的本职。
     """
-    if api_key or enabled_tokens > 0:
+    if _configured_key(api_key) or enabled_tokens > 0:
         return None
     return (
-        "公网模式必须先配凭证：--api-key 或至少一枚启用中的下游令牌"
-        "（`token add`）。无凭证上公网等于把网关白送给全网。"
+        "公网模式必须先配凭证：--api-key（不能用默认的 rh_local_dev）"
+        "或至少一枚启用中的下游令牌（`token add`）。"
+        "无凭证上公网等于把网关白送给全网。"
     )
 
 
@@ -157,8 +171,9 @@ def _cmd_serve(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--api-key",
-        default="rh_local_dev",
-        help="发给客户端的下游凭证（与上游 Key 无关）；传空字符串则关闭鉴权",
+        default=DEFAULT_LOCAL_KEY,
+        help="发给客户端的下游凭证（与上游 Key 无关）；传空字符串则关闭鉴权。"
+             "默认值只用于本机演示，**公网模式不接受它**",
     )
     parser.add_argument(
         "--event-delay",
