@@ -38,6 +38,7 @@ from . import guard as guard_module
 from . import alerts as alerts_module
 from . import notify as notify_module
 from . import referral as referral_module
+from . import deeplink as deeplink_module
 from . import ws as ws_module
 from . import money
 from . import inproc
@@ -2222,6 +2223,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             if path == "/api/user/email":
                 self._user_email(user)
                 return
+            if path == "/api/user/deeplinks":
+                self._user_deeplinks(user)
+                return
             if path == "/api/user/referral":
                 cfg = referral_module.load(paths.referral_path())
                 store = self._referral_store()
@@ -4317,6 +4321,50 @@ class RelayHandler(BaseHTTPRequestHandler):
             "rpm": int(t.rpm),
             "created_at": float(t.created_at or 0.0),
         }
+
+    def _public_base(self) -> str:
+        """站点对外地址：反代后要认 X-Forwarded-Proto/Host，否则会拼出 http://。"""
+        proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+        host = str(self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        if not host:
+            host = str(self.headers.get("Host") or "").strip()
+        if not proto:
+            proto = "https" if self.headers.get("X-Forwarded-Ssl") == "on" else "http"
+        return f"{proto}://{host}" if host else ""
+
+    def _user_deeplinks(self, user: Any) -> None:
+        """生成一键配置深链。含真实 key，所以只经会话鉴权、不落日志。"""
+        from urllib.parse import parse_qs, urlsplit
+
+        query = parse_qs(urlsplit(self.path).query)
+        client = str((query.get("client") or [""])[0]).lower()
+        app = str((query.get("app") or ["claude"])[0]).lower()
+
+        tokens = [t for t in self._own_tokens(user) if getattr(t, "enabled", True)]
+        if not tokens:
+            self._send_json(409, {"ok": False,
+                                  "error": "还没有令牌，先创建一枚再生成深链"})
+            return
+        key = tokens[0].token
+        model = str((query.get("model") or [""])[0])
+
+        cfg = deeplink_module.Config(base_url=self._public_base(),
+                                     api_key=key, model=model,
+                                     site_name="relay-hub")
+        if not cfg.base_url:
+            self._send_json(400, {"ok": False, "error": "无法确定站点地址（缺少 Host）"})
+            return
+        if client:
+            try:
+                uri = deeplink_module.build(cfg, client, app=app)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "client": client,
+                                  "label": deeplink_module.LABELS.get(client, client),
+                                  "uri": uri})
+            return
+        self._send_json(200, {"ok": True, "links": deeplink_module.all_links(cfg, app=app)})
 
     def _user_tokens_list(self) -> None:
         user = self._session_user()
