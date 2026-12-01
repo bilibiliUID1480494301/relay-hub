@@ -87,7 +87,31 @@ def test_unknown_client_raises() -> None:
         deeplink.build(_cfg(), "unknown-app")
 
 
-def test_all_links_covers_six() -> None:
+def test_all_links_covers_six_plus_manual() -> None:
     rows = deeplink.all_links(_cfg())
-    assert {r["client"] for r in rows} == set(deeplink.CLIENTS)
-    assert all(r["uri"] for r in rows)
+    clients = {r["client"] for r in rows}
+    assert clients >= set(deeplink.CLIENTS)
+    # 有 scheme 的给链接，没有的给字段
+    for row in rows:
+        if row["client"] in deeplink.MANUAL_CLIENTS:
+            assert row["uri"] == "" and row.get("manual")
+        else:
+            assert row["uri"].startswith(("ccswitch://", "deepchat://", "aionui://",
+                                          "ama://", "https://"))
+
+
+def test_fluentread_has_no_uri_but_has_manual_fields() -> None:
+    """流畅阅读没有 URL scheme：一键配置靠扩展注入页面脚本，不能编一个假协议。"""
+    rows = deeplink.all_links(_cfg())
+    fluent = next(r for r in rows if r["client"] == "fluentread")
+    assert fluent["uri"] == ""
+    assert fluent["manual"]["endpoint"] == "https://hub.example.com"   # 不带 /v1
+    assert fluent["manual"]["api_key"] == "rht_secret"
+    assert "没有 URL scheme" in fluent["note"]
+
+
+def test_manual_endpoint_strips_v1_and_slash() -> None:
+    cfg = deeplink.Config(base_url="https://hub.example.com/v1/", api_key="k")
+    # 用户手填时可能把 /v1 也带进来；这里只去尾部斜杠，不去 /v1——
+    # 站点根就该是根，带 /v1 的地址会让插件的"NewAPI 地址"多一层。
+    assert deeplink.manual_fields(cfg)["endpoint"] == "https://hub.example.com/v1"

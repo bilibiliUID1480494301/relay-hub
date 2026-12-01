@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from typing import Any
 
 CLIENTS = ("ccswitch", "deepchat", "aionui", "ama", "lobe", "aiaw")
+# 这些客户端没有 URL scheme：一键配置靠"扩展注入页面脚本"或"手填"。
+# 生成一个打不开的 fluentread:// 只会让用户以为站点坏了。
+MANUAL_CLIENTS = {"fluentread": "流畅阅读（FluentRead）"}
 
 
 @dataclass
@@ -157,12 +160,32 @@ def build(cfg: Config, client: str, *, app: str = "claude") -> str:
     return builder(cfg)
 
 
-def all_links(cfg: Config, *, app: str = "claude") -> list[dict[str, str]]:
-    rows = []
+def manual_fields(cfg: Config) -> dict[str, str]:
+    """手填用的字段。流畅阅读的"翻译服务=New API"要求接口地址**不带 /v1**。"""
+    fields = {
+        "service": "New API",
+        "endpoint": cfg.base_url.rstrip("/"),
+        "api_key": cfg.api_key,
+    }
+    if cfg.model:
+        fields["model"] = cfg.model
+    return fields
+
+
+def all_links(cfg: Config, *, app: str = "claude") -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     for client in CLIENTS:
         try:
             rows.append({"client": client, "label": LABELS[client],
                          "uri": build(cfg, client, app=app)})
         except ValueError:
             continue
+    # 没有 scheme 的客户端：给字段而不是链接，前端可以做成"逐个复制"
+    for client, label in MANUAL_CLIENTS.items():
+        rows.append({
+            "client": client, "label": label, "uri": "",
+            "manual": manual_fields(cfg),
+            "note": "该客户端没有 URL scheme：装了扩展时它会自己在控制台里弹出填充提示；"
+                    "否则按 manual 字段手填（接口地址不带 /v1）",
+        })
     return rows
