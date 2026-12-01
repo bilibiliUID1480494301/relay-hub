@@ -62,6 +62,7 @@ from .. import paths
 from . import atomicio
 from . import audit as audit_module
 from . import pluginlogs as pluginlogs_module
+from . import logstats
 from . import reqlog as reqlog_module
 from . import toip as toip_module
 from . import newapi as newapi_module
@@ -704,6 +705,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/api/users": self._users_state,
             "/api/codes": self._codes_state,
             "/api/requests": self._requests_state,
+            "/api/logs/summary": self._logs_summary,
             "/api/usage": self._usage_state,
             "/api/audit": self._audit_state,
             "/api/plugins": self._plugins_state,
@@ -1701,6 +1703,21 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         self._error(405, f"{method} 不支持")
 
+
+    def _logs_summary(self) -> dict[str, Any]:
+        """日志聚合：RPM / TPM / 失败率 / 按模型与令牌的分布。
+
+        与 /api/requests 的分工：那条给明细（逐笔查），这条给"现在多快、
+        谁在占"。窗口默认 60 分钟，最多 24 小时。
+        """
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            minutes = min(max(int((query.get("minutes") or ["60"])[0]), 1), 1440)
+        except ValueError:
+            minutes = 60
+        rows = reqlog_module.tail(self.server.requests_log_path,
+                                  limit=min(50000, max(2000, minutes * 240)))  # type: ignore[attr-defined]
+        return logstats.summarize(rows, minutes=minutes)
 
     def _requests_state(self) -> dict[str, Any]:
         query = parse_qs(urlsplit(self.path).query)

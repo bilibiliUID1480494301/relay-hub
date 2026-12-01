@@ -962,12 +962,31 @@ def _panel_wallpaper() -> dict:
     return wallpaper_module.normalize(cfg)
 
 
+def _dark_scheme_css(has_custom_bg: bool) -> str:
+    """跟随系统深色：只覆盖颜色令牌，不动布局。
+
+    壁纸/自定义背景色是站长显式选的，深色模式下不抢它的 body 背景，
+    只把文字与描边换成浅色——否则深色背景上仍是深色字，直接看不见。
+    """
+    body = "" if has_custom_bg else "body{background-color:#14131C}"
+    return (
+        "<style id=\"rh-dark\">"
+        "@media (prefers-color-scheme: dark){"
+        ":root{--fg:#E8E6F2;--muted:#A8A6C0;--line:#33314A;--panel:#1E1D2A;"
+        "--accent:#5B9BE0}"
+        + body +
+        "}</style>"
+    )
+
+
 def _apply_panel_theme(html: str) -> str:
     """把背景 CSS 与壁纸脚本注入面板模板（不铺伪元素层：它会盖住内容）。"""
     bg = _panel_bg_css()
     cfg = _panel_wallpaper()
     script = wallpaper_module.rotate_script(cfg)
     html = html.replace("__THEME_BG__", bg, 1)
+    custom_bg = "background-color:" in bg
+    html = html.replace("</head>", _dark_scheme_css(custom_bg) + "</head>", 1)
     if cfg.get("images"):
         # 面板卡片默认不透明，壁纸只在登录页露出来。有壁纸时把 --panel 换成
         # 半透明并加一点背景模糊：既看得见图，表格文字也不糊。
