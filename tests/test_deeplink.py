@@ -108,6 +108,13 @@ def test_fluentread_has_no_uri_but_has_manual_fields() -> None:
     assert fluent["manual"]["endpoint"] == "https://hub.example.com"   # 不带 /v1
     assert fluent["manual"]["api_key"] == "rht_secret"
     assert "没有 URL scheme" in fluent["note"]
+    # 信标按 client 归属：权威标志在前
+    assert fluent["beacons"][0] == "__fluentReadUserscriptBootstrapped"
+    assert "__FLUENTREAD_ICON_DATA__" in fluent["beacons"]
+    # 其它行的载荷里不该出现 FluentRead 的信标（否则前端会误判）
+    for row in rows:
+        if row["client"] != "fluentread":
+            assert "beacons" not in row
 
 
 def test_manual_endpoint_strips_v1_and_slash() -> None:

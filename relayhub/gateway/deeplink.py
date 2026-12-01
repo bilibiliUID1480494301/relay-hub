@@ -24,6 +24,14 @@ CLIENTS = ("ccswitch", "deepchat", "aionui", "ama", "lobe", "aiaw")
 # 这些客户端没有 URL scheme：一键配置靠"扩展注入页面脚本"或"手填"。
 # 生成一个打不开的 fluentread:// 只会让用户以为站点坏了。
 MANUAL_CLIENTS = {"fluentread": "流畅阅读（FluentRead）"}
+# 各客户端在页面全局留下的信标（按 client 归属，不共用）。
+# 排在前面的是"权威"标志：__fluentReadUserscriptBootstrapped 是防重复注入的 guard，
+# 只有真正跑过注入脚本才会置位；__FLUENTREAD_ICON_DATA__ 是数据变量，辅助判断。
+# 名字来自 FluentRead 构建脚本 verify-userscript-build.mjs。
+# 注意：全局变量任何页面脚本都能写，**只能当 UI 提示，不能当安全凭据**。
+CLIENT_BEACONS = {
+    "fluentread": ("__fluentReadUserscriptBootstrapped", "__FLUENTREAD_ICON_DATA__"),
+}
 
 
 @dataclass
@@ -182,10 +190,13 @@ def all_links(cfg: Config, *, app: str = "claude") -> list[dict[str, Any]]:
             continue
     # 没有 scheme 的客户端：给字段而不是链接，前端可以做成"逐个复制"
     for client, label in MANUAL_CLIENTS.items():
-        rows.append({
+        row: dict[str, Any] = {
             "client": client, "label": label, "uri": "",
             "manual": manual_fields(cfg),
             "note": "该客户端没有 URL scheme：装了扩展时它会自己在控制台里弹出填充提示；"
                     "否则按 manual 字段手填（接口地址不带 /v1）",
-        })
+        }
+        if client in CLIENT_BEACONS:   # 只有真的留信标的客户端才给，避免前端误判
+            row["beacons"] = list(CLIENT_BEACONS[client])
+        rows.append(row)
     return rows

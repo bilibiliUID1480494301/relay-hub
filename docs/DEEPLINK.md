@@ -82,3 +82,40 @@ NewAPI 那边的"一键填充"是另一套机制：
 `…/v1/v1/chat/completions`。
 
 编一个打不开的 `fluentread://` 比不给更糟：用户会以为站点坏了，而不是客户端没这功能。
+
+### 它是怎么"发现"扩展的
+
+两侧各有一层，别混在一起：
+
+| 层 | 谁做 | 做法 |
+|---|---|---|
+| 扩展识别"New API" | FluentRead 自己 | 服务注册表里 `newapi` 是独立条目（`entrypoints/utils/newApi.ts`），密钥存 `config.token[services.newapi]`，`isNewApi()` 控制专属 UI |
+| 控制台发现"扩展" | 站点前端 | 轮询页面全局信标 `__FLUENTREAD_ICON_DATA__` / `__fluentReadUserscriptBootstrapped`，有则渲染"一键填充"入口 |
+
+本站实现了第二层的**检测**：面板登录后最多轮询 20 秒，信标命中就在右下角提示
+"已检测到流畅阅读"，并告诉你该填哪三项。信标名单**从接口取**
+（`manual` 行里的 `beacons`），前端不硬编变量名。
+
+判定顺序：`__fluentReadUserscriptBootstrapped` 是权威标志（防重复注入的 guard，
+只有真跑过注入脚本才置位）；`__FLUENTREAD_ICON_DATA__` 只是数据变量，作辅助。
+两者任一存在即认为扩展在——但见下一节的安全边界。
+
+### 信标不是安全凭据
+
+`__fluentReadUserscriptBootstrapped` 与 `__FLUENTREAD_ICON_DATA__` 都是**页面全局变量**，
+任何脚本都能写。它只能用来决定"要不要显示那个入口"，**不能当作鉴权依据**，
+也不能用来确认"用户真的装了扩展"。真要确认，得由扩展自己发起带签名的握手。
+
+**没有实现的是"写进扩展"**——扩展侧目前没有公开稳定的写入协议（接口或事件），
+所以这里给的是"检测 + 字段"，用户仍要在扩展里粘贴一次。
+伪造一次"已导入"的假象比不做更糟。
+
+前端兜底用 `row.beacons ?? []`：非 FluentRead 的行没有这个键，
+Python 侧也不该给空数组冒充"该客户端有信标"。
+
+`beacons` 是**每个 manual 行里的字段**（不是顶层字段），形如：
+
+```json
+{"client": "fluentread", "beacons": ["__fluentReadUserscriptBootstrapped",
+                                     "__FLUENTREAD_ICON_DATA__"]}
+```

@@ -1325,6 +1325,35 @@ function renderAuth(showRegister){
   document.getElementById('a-switch').onclick=function(){renderAuth(!showRegister);};
   document.getElementById('a-pass').onkeydown=function(e){if(e.key==='Enter')(showRegister?doRegister:doLogin)();};
 }
+/* 检测扩展：信标名单从接口拿，不在前端硬编（前端与后端共用一份真相）。
+   信标是页面全局变量，任何脚本都能写 —— 只用于 UX 提示，不作安全判断。 */
+(function(){
+  var ticks=0;
+  var timer=setInterval(async function(){
+    ticks++;
+    if(ticks>40){clearInterval(timer);return;}
+    if(typeof api!=='function') return;
+    var authBox=document.getElementById('auth');
+    if(authBox&&authBox.style.display!=='none') return;   /* 未登录，等登录后再说 */
+    clearInterval(timer);
+    try{
+      var j=await api('/api/user/deeplinks');
+      var row=(j.links||[]).filter(function(x){return x.client==='fluentread';})[0];
+      var beacons=(row&&row.beacons)||[];
+      var hit=beacons.some(function(name){return !!window[name];});
+      if(!hit) return;
+      var chip=document.createElement('div');
+      chip.id='fr-chip';
+      chip.style.cssText='position:fixed;right:16px;bottom:16px;z-index:99;padding:8px 12px;'
+        +'border-radius:10px;background:var(--card,#fff);box-shadow:0 6px 24px rgba(0,0,0,.16);'
+        +'font-size:12px;line-height:1.5;max-width:260px';
+      chip.innerHTML='<b>已检测到流畅阅读</b><br>在「令牌」页复制接口地址与密钥，'
+        +'到扩展里选「New API」粘贴（接口地址不带 /v1）';
+      document.body.appendChild(chip);
+    }catch(e){}
+  },500);
+})();
+
 async function doLogin(){
   var j=await api('/api/auth/login',{username:document.getElementById('a-user').value.trim(),
     password:document.getElementById('a-pass').value});
