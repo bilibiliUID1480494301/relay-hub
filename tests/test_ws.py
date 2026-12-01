@@ -167,8 +167,15 @@ def test_notify_requires_auth_and_sends_snapshot(tmp_path: Path) -> None:
         conn.read_frame()  # hello
         sent = alerts.HUB.publish({"type": "quota_low", "token": "dev"}, token_name="dev")
         assert sent >= 1
-        opcode, payload = conn.read_frame()
-        assert json.loads(payload.decode())["type"] == "quota_low"
+        # 全量并发时可能先收到本测试之外的事件（HUB 是进程级单例），
+        # 读到目标类型为止，避免偶发失败掩盖真问题
+        for _ in range(10):
+            opcode, payload = conn.read_frame()
+            data = json.loads(payload.decode())
+            if data.get("type") == "quota_low":
+                break
+        else:
+            pytest.fail("没等到 quota_low 推送")
         sock.close()
     finally:
         server.shutdown()

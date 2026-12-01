@@ -3588,7 +3588,9 @@ tbody tr:hover td{ background:var(--accent-soft); }
 <div class="pane" id="pane-requests" style="display:none">
 <section class="panel">
   <h2>请求明细</h2>
+  <section class="cards" id="r-cards" style="margin-bottom:12px"></section>
   <div class="row">
+    <button id="r-export" class="ghost">导出 CSV</button>
     <label>来源 <select id="r-source"><option value="">全部</option><option value="app">App 客户端</option><option value="api">直连 API</option></select></label>
     <label>令牌 <input id="r-token" placeholder="按设备过滤"></label>
     <label>客户端用户 <input id="r-user" placeholder="按客户端身份过滤"></label>
@@ -4537,7 +4539,23 @@ document.getElementById('pane-policy').onclick=function(ev){
 
 // ---- 请求明细 ----
 
+function renderRequestCards(){
+  api('GET','/api/logs/summary?minutes=60').then(function(s){
+    function card(label,value,note){
+      return '<div class="card"><span>'+esc(label)+'</span><b>'+esc(String(value))+'</b>'
+        +(note?'<div class="hint">'+esc(note)+'</div>':'')+'</div>';
+    }
+    var fail=(s.fail_rate*100).toFixed(1)+'%';
+    document.getElementById('r-cards').innerHTML=
+      card('RPM', s.rpm, '近 60 秒；5 分钟均值 '+s.rpm_5m)
+      +card('TPM', s.tpm, '近 60 秒；5 分钟均值 '+s.tpm_5m)
+      +card('失败率', fail, s.failed+' / '+s.requests+' 条')
+      +card('窗口扣点', s.cost, s.window_minutes+' 分钟内');
+  }).catch(function(){});
+}
+
 function loadRequests(){
+  renderRequestCards();
   var q=new URLSearchParams();
   var t=document.getElementById('r-token').value.trim();
   var u=document.getElementById('r-user').value.trim();
@@ -4587,6 +4605,16 @@ function loadRequests(){
   }).catch(function(e){toast('加载失败：'+e.message,false);});
 }
 document.getElementById('r-load').onclick=loadRequests;
+document.getElementById('r-export').onclick=function(){
+  var q=new URLSearchParams();
+  var t=document.getElementById('r-token').value.trim();
+  var m=document.getElementById('r-model').value.trim();
+  if(t){q.set('token',t);}
+  if(m){q.set('model',m);}          /* 后端按 token 过滤，model 只用于提示 */
+  q.set('limit',document.getElementById('r-limit').value);
+  q.set('format','csv');
+  location.href='/api/requests?'+q.toString();
+};
 
 // ---- 用量 ----
 
