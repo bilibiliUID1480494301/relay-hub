@@ -699,6 +699,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             # 走 _send_json(200, fn())，而 _totp_recovery 自己写响应）。
             self._handle("GET")
             return
+        if path == "/api/requests" and (parse_qs(urlsplit(self.path).query)
+                                        .get("format") or [""])[0] == "csv":
+            self._requests_csv()
+            return
         read_routes = {
             "/api/clients": self._clients_state,
             "/api/tokens": self._tokens_state,
@@ -1718,6 +1722,43 @@ class AdminHandler(BaseHTTPRequestHandler):
         rows = reqlog_module.tail(self.server.requests_log_path,
                                   limit=min(50000, max(2000, minutes * 240)))  # type: ignore[attr-defined]
         return logstats.summarize(rows, minutes=minutes)
+
+    def _requests_csv(self) -> None:
+        """站长侧日志导出（明细）。与用户侧 /api/user/logs 的 CSV 同列，
+        区别是不按令牌收窄——站长要的是全站明细。"""
+        import csv as _csv
+        import io as _io
+
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            limit = min(int((query.get("limit") or ["5000"])[0] or 5000), 50000)
+        except ValueError:
+            limit = 5000
+        rows = reqlog_module.tail(self.server.requests_log_path, limit=limit)  # type: ignore[attr-defined]
+        token_filter = (query.get("token") or [""])[0]
+        if token_filter:
+            rows = [e for e in rows if e.get("token") == token_filter]
+
+        buf = _io.StringIO()
+        writer = _csv.writer(buf)
+        writer.writerow(["时间", "令牌", "模型", "渠道", "结果", "流", "输入tokens",
+                         "输出tokens", "缓存读", "耗时ms", "扣点", "上游成本", "备注"])
+        for e in rows:
+            writer.writerow([
+                e.get("ts", ""), e.get("token", ""), e.get("model", ""),
+                e.get("channel", ""), "ok" if e.get("ok") else "fail",
+                "stream" if e.get("stream") else "sync",
+                e.get("tokens_in", 0), e.get("tokens_out", 0), e.get("cache_read", 0),
+                e.get("ms", ""), e.get("cost", 0), e.get("upstream_cost", 0),
+                str(e.get("reason") or "")[:200],
+            ])
+        payload = buf.getvalue().encode("utf-8-sig")   # BOM：Excel 直接双击不乱码
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", 'attachment; filename="relayhub-logs.csv"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def _requests_state(self) -> dict[str, Any]:
         query = parse_qs(urlsplit(self.path).query)

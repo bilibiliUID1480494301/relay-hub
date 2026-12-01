@@ -1,6 +1,6 @@
 [project]
 name = "hubrelay"
-version = "0.12.84"
+version = "0.12.85"
 description = "Self-hosted LLM gateway & relay station, from LAN to the public internet (tunnel-friendly): multi-upstream key pool, downstream tokens, quota & usage accounting, MCP & A2A routing, E2E envelope encryption, one-line Python station setup; OpenAI/Anthropic-compatible (自托管大模型中转站/网关，局域网与公网两用)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -62,3 +62,6 @@ qr = ["qrcode>=8.0"]
 e2e = ["cryptography>=42.0"]
 # TTS 的 WebSocket 流式才需要；HTTP 整段合成与服务端余额推送都不需要它。
 tts-ws = ["websockets>=12"]
+# Passkey（WebAuthn）验签需要 ECDSA —— 标准库没有。
+# 未安装时 Passkey 入口显示为不可用，密码登录不受影响。
+passkey = ["cryptography>=42.0"]
