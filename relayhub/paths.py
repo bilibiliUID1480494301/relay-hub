@@ -240,3 +240,8 @@ def notify_path() -> Path:
 def referral_path() -> Path:
     """推荐计划：阶梯配置与绑定关系（默认关闭）。"""
     return relayhub_home() / "referral.json"
+
+
+def passkey_path() -> Path:
+    """Passkey 凭证（公钥与计数器；私钥永不出设备）。"""
+    return relayhub_home() / "passkeys.json"

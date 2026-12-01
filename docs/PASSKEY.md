@@ -1,6 +1,6 @@
 # Passkey（WebAuthn）
 
-**当前状态：验签核心已就绪，HTTP 与界面待接。** 登录入口不会因为这一项而改变。
+**当前状态：验签核心与 HTTP 接口已就绪，界面未接。** 密码登录始终保留。
 
 ## 为什么是可选项
 
@@ -39,9 +39,19 @@ pip install "hubrelay[passkey]"     # cryptography>=42
 
 | 项 | 说明 |
 |---|---|
-| HTTP 接口 | `/api/user/passkey/*` 尚未挂载 |
-| 前端调用 | `navigator.credentials.create/get` 的页面逻辑 |
+| 前端调用 | `navigator.credentials.create/get` 的页面逻辑未写（目前只能用接口） |
 | 真机验证 | Touch ID / Windows Hello 未测——它们的 attestation 行为有差异 |
+
+### 接口
+
+| 入口 | 方法 | 说明 |
+|---|---|---|
+| `/api/user/passkey` | GET | 列出凭证 + `available`（依赖是否装好） |
+| `/api/user/passkey/options` | POST | `{kind:"register"\|"login"}` → 挑战与参数 |
+| `/api/user/passkey/verify` | POST | 注册校验或登录校验（登录成功返回 `session`） |
+| `/api/user/passkey/remove` | POST | `{credential_id}` |
+
+挑战一次性、5 分钟过期；未装 `cryptography` 时统一回 501 并给出装法。
 
 **在真机验证之前，不建议把 Passkey 作为唯一登录方式。** 先做"可选的第二因子"，
 密码登录始终保留，这样即使实现有瑕疵也不会把人锁在门外。

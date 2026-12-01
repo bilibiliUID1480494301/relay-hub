@@ -39,6 +39,7 @@ from . import alerts as alerts_module
 from . import notify as notify_module
 from . import referral as referral_module
 from . import deeplink as deeplink_module
+from . import passkey as passkey_module
 from . import ws as ws_module
 from . import money
 from . import inproc
@@ -2271,6 +2272,20 @@ class RelayHandler(BaseHTTPRequestHandler):
             if path == "/api/user/email":
                 self._user_email(user)
                 return
+            if path == "/api/user/passkey":
+                self._user_passkey_list(user)
+                return
+            # 三条写成显式路径：doc_audit 只认字面量，通配前缀它看不见，
+            # 文档里就会报"接口不存在"。
+            if path == "/api/user/passkey/options":
+                self._user_passkey_action(user, "options")
+                return
+            if path == "/api/user/passkey/verify":
+                self._user_passkey_action(user, "verify")
+                return
+            if path == "/api/user/passkey/remove":
+                self._user_passkey_action(user, "remove")
+                return
             if path == "/api/user/deeplinks":
                 self._user_deeplinks(user)
                 return
@@ -3524,6 +3539,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         if path == "/api/user/logs":
             self._user_logs()
             return
+        if path == "/api/user/passkey":
+            user = self._session_user()
+            if user is None:
+                self._send_json(401, {"ok": False, "error": "请先登录"})
+                return
+            self._user_passkey_list(user)
+            return
         if path == "/api/user/me":
             user = self._session_user()
             if user is None or self.users is None:
@@ -4379,6 +4401,117 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not proto:
             proto = "https" if self.headers.get("X-Forwarded-Ssl") == "on" else "http"
         return f"{proto}://{host}" if host else ""
+
+    # ---- Passkey（可选依赖 cryptography）----
+
+    def _passkey_challenges(self) -> Any:
+        store = getattr(self.server, "_passkey_challenges", None)
+        if store is None:
+            store = passkey_module.Challenges()
+            self.server._passkey_challenges = store  # type: ignore[attr-defined]
+        return store
+
+    def _passkey_store(self) -> Any:
+        store = getattr(self.server, "_passkey_store", None)
+        if store is None:
+            store = passkey_module.PasskeyStore(paths.passkey_path())
+            self.server._passkey_store = store  # type: ignore[attr-defined]
+        return store
+
+    def _user_passkey_list(self, user: Any) -> None:
+        items = [{"credential_id": c.credential_id, "label": c.label,
+                  "created_at": c.created_at, "last_used": c.last_used}
+                 for c in self._passkey_store().list_for(user.user_id)]
+        self._send_json(200, {"ok": True, "available": passkey_module.available(),
+                              "credentials": items})
+
+    def _user_passkey_action(self, user: Any, action: str) -> None:
+        if not passkey_module.available():
+            self._send_json(501, {"ok": False,
+                                  "error": "Passkey 需要可选依赖：pip install hubrelay[passkey]"})
+            return
+        store = self._passkey_store()
+        challenges = self._passkey_challenges()
+        base = self._public_base()
+        rp_id = urlsplit(base).hostname or "localhost"
+
+        if action == "options" and self.command == "POST":
+            body = self._read_json() or {}
+            kind = str(body.get("kind") or "login")
+            challenge = challenges.issue(user.user_id, kind)
+            if kind == "register":
+                self._send_json(200, {
+                    "ok": True, "challenge": challenge, "kind": "register",
+                    "rp": {"id": rp_id, "name": "relay-hub"},
+                    "user": {"id": passkey_module.b64url_encode(user.user_id.encode()),
+                             "name": user.username, "displayName": user.username},
+                    "excludeCredentials": [
+                        {"type": "public-key", "id": c.credential_id}
+                        for c in store.list_for(user.user_id)
+                    ],
+                })
+                return
+            self._send_json(200, {
+                "ok": True, "challenge": challenge, "kind": "login", "rpId": rp_id,
+                "allowCredentials": [
+                    {"type": "public-key", "id": c.credential_id}
+                    for c in store.list_for(user.user_id)
+                ],
+            })
+            return
+
+        if action == "verify" and self.command == "POST":
+            body = self._read_json() or {}
+            kind = str(body.get("kind") or "login")
+            challenge = str(body.get("challenge") or "")
+            owner = challenges.consume(challenge, kind)
+            if owner is None or owner != user.user_id:
+                self._send_json(400, {"ok": False, "error": "挑战不匹配或已过期"})
+                return
+            try:
+                if kind == "register":
+                    credential = passkey_module.verify_registration(
+                        client_data_json=str(body.get("clientDataJSON") or ""),
+                        attestation_object=str(body.get("attestationObject") or ""),
+                        challenge=challenge, origin=base, rp_id=rp_id,
+                    )
+                    credential.label = str(body.get("label") or "")[:40]
+                    store.add(user.user_id, credential)
+                    audit_module.record("passkey.register", path=paths.audit_path(),
+                                        user=user.username,
+                                        credential=credential.credential_id)
+                    self._send_json(200, {"ok": True, "credential_id": credential.credential_id})
+                    return
+                found = store.find(str(body.get("credentialId") or ""))
+                if found is None or found[0] != user.user_id:
+                    self._send_json(400, {"ok": False, "error": "凭证不存在"})
+                    return
+                counter = passkey_module.verify_assertion(
+                    credential=found[1],
+                    client_data_json=str(body.get("clientDataJSON") or ""),
+                    authenticator_data=str(body.get("authenticatorData") or ""),
+                    signature=str(body.get("signature") or ""),
+                    challenge=challenge, origin=base, rp_id=rp_id,
+                )
+                store.touch(found[1].credential_id, counter)
+                sid = self._issue_session(user.user_id)
+                audit_module.record("passkey.login", path=paths.audit_path(),
+                                    user=user.username, credential=found[1].credential_id)
+                self._send_json(200, {"ok": True, "session": sid})
+            except passkey_module.PasskeyError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if action == "remove" and self.command == "POST":
+            body = self._read_json() or {}
+            removed = store.remove(user.user_id, str(body.get("credential_id") or ""))
+            payload = {"ok": removed}
+            if not removed:
+                payload["error"] = "凭证不存在"
+            self._send_json(200 if removed else 404, payload)
+            return
+
+        self._send_json(404, {"ok": False, "error": "未知的 Passkey 动作"})
 
     def _user_deeplinks(self, user: Any) -> None:
         """生成一键配置深链。含真实 key，所以只经会话鉴权、不落日志。"""

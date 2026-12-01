@@ -317,3 +317,38 @@ def verify_assertion(*, credential: Credential, client_data_json: str,
     except Exception as exc:  # noqa: BLE001 - 验签失败统一给同一句
         raise PasskeyError("签名校验失败") from exc
     return auth.sign_count
+
+
+# ---------------------------------------------------------------- 挑战存储
+
+
+class Challenges:
+    """一次性挑战：5 分钟过期，用过即删。
+
+    进程内存态：重启后未完成的注册/登录会失败一次，用户重试即可——
+    比落盘简单，也不会把"半截凭证"留在磁盘上。
+    """
+
+    def __init__(self, ttl: float = CHALLENGE_TTL) -> None:
+        self.ttl = ttl
+        self._lock = __import__("threading").Lock()
+        self._items: dict[str, tuple[str, str, float]] = {}   # challenge -> (user_id, kind, ts)
+
+    def issue(self, user_id: str, kind: str) -> str:
+        challenge = b64url_encode(secrets.token_bytes(32))
+        with self._lock:
+            now = time.time()
+            self._items = {k: v for k, v in self._items.items() if now - v[2] <= self.ttl}
+            self._items[challenge] = (user_id, kind, now)
+        return challenge
+
+    def consume(self, challenge: str, kind: str) -> str | None:
+        """校验并消费。返回 user_id；不匹配/过期返回 None。"""
+        with self._lock:
+            item = self._items.pop(challenge, None)
+        if item is None:
+            return None
+        user_id, item_kind, ts = item
+        if item_kind != kind or time.time() - ts > self.ttl:
+            return None
+        return user_id
