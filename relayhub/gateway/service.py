@@ -4366,6 +4366,11 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     # ---- 自助密钥：用户建自己的 key，参数自己选（额度/有效期/模型/IP/自查） ----
 
+    # 普通用户自建令牌的上界。没有上界等于让用户自己把闸门抬到无穷：
+    # 令牌额度确实是扣费闸门（quota_left），把 0 改成 10^12 就绕过了站点配额。
+    USER_TOKEN_MAX_DAYS = 3650            # 最长 10 年
+    USER_TOKEN_QUOTA_CEILING = 10 ** 12   # 账号不限额度时的硬顶
+
     USER_TOKEN_LIMIT = 20  # 单账号最多持有多少把，防刷爆索引
 
     def _own_tokens(self, user: Any) -> list[Any]:
@@ -4556,6 +4561,27 @@ class RelayHandler(BaseHTTPRequestHandler):
         items.sort(key=lambda x: x["created_at"])
         self._send_json(200, {"ok": True, "tokens": items, "limit": self.USER_TOKEN_LIMIT})
 
+    def _clamp_token_limits(self, user: Any, quota_raw: Any, days_raw: Any,
+                            rpm_raw: Any) -> tuple[int, int, list[str]]:
+        """把用户自建的令牌额度/有效期夹到套餐范围内。
+
+        返回 (额度, 天数, 提示列表)。提示会回给前端，让用户知道被收紧了——
+        静默改值比拒绝更糟：用户以为拿到了 1e12 额度。
+        """
+        quota = max(0, int(quota_raw or 0))
+        days = max(0, int(days_raw or 0))
+        notes: list[str] = []
+        ceiling = int(getattr(user, "quota", 0))
+        if ceiling < 0:                       # 不限额度的账号：给个硬顶防溢出
+            ceiling = self.USER_TOKEN_QUOTA_CEILING
+        if quota > ceiling:
+            quota = max(0, ceiling)
+            notes.append(f"令牌额度已按账户额度收紧为 {quota}")
+        if days > self.USER_TOKEN_MAX_DAYS:
+            days = self.USER_TOKEN_MAX_DAYS
+            notes.append(f"有效期已收紧为 {self.USER_TOKEN_MAX_DAYS} 天")
+        return quota, days, notes
+
     def _user_token_create(self, user: Any) -> None:
         body = self._read_json() or {}
         name = str(body.get("name") or "").strip()
@@ -4568,8 +4594,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            quota = max(0, int(body.get("quota_tokens") or 0))
-            days = max(0, int(body.get("days") or 0))
+            quota, days, note = self._clamp_token_limits(
+                user, body.get("quota_tokens"), body.get("days"), body.get("rpm")
+            )
             rpm = max(0, int(body.get("rpm") or 0))
         except (TypeError, ValueError):
             self._send_json(400, {"ok": False, "error": "额度/有效期/RPM 必须是非负整数"})
@@ -4620,7 +4647,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                 rec.enabled = bool(body.get("enabled"))
                 changed.append(f"enabled={rec.enabled}")
             if "quota_tokens" in body:
-                rec.quota_tokens = max(0, int(body.get("quota_tokens") or 0))
+                # 与创建同一条上界：改令牌不能成为抬升闸门的后门
+                # 更新不改有效期，传 0 表示"不动天数"
+                rec.quota_tokens, _d, _n = self._clamp_token_limits(
+                    user, body.get("quota_tokens"), 0, 0
+                )
                 changed.append(f"quota_tokens={rec.quota_tokens}")
             if "allow_self_query" in body:
                 rec.allow_self_query = bool(body.get("allow_self_query"))

@@ -52,6 +52,9 @@ def write_json_atomic(path: Path, payload: Any) -> None:
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         replace_with_retry(tmp, path)
+        # os.replace 会沿用临时文件的权限，而临时文件受 umask 影响（常见 644）。
+        # 落盘后补一次收紧：users.json 里是口令哈希，不该比 tokens.json 更宽。
+        ensure_private(path)
     finally:
         # replace 成功后 tmp 已不存在；写失败时清理，避免残留垃圾
         if tmp.exists():
