@@ -425,7 +425,11 @@ class UserPool:
         delta = max(0, pre) - max(0, actual)
         if user.quota >= 0:
             user.quota += delta
-        user.used = max(0, user.used - delta)
+            user.used = max(0, user.used - delta)
+        else:
+            # 不限额度账号：预扣阶段直接 return True，used 没被加过，
+            # 所以这里不能套 delta（会把 used 冲成 0），只能按实际累加。
+            user.used += max(0, actual)
 
 
 class UserStore:
