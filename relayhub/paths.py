@@ -132,6 +132,16 @@ def users_path() -> Path:
     return relayhub_home() / "users.json"
 
 
+def extern_users_path() -> Path:
+    """外部用户库源配置（端点 + 字段映射 + 出站凭据）。
+
+    独立文件的理由：它是「对接别人的账号系统」的配置，与本地用户/额度
+    无关；删掉这个文件应当等价于「关掉对接」，而不是把本地用户也带走。
+    里面有出站凭据，落盘 0600。
+    """
+    return relayhub_home() / "extern_users.json"
+
+
 def site_path() -> Path:
     """站点个性化配置（站点名称），与 users.json 同目录。"""
     return relayhub_home() / "site.json"

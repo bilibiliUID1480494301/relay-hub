@@ -33,6 +33,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -68,6 +69,52 @@ _RUNTIME_ONLY_FIELDS = ("usage",)
 
 class TokenError(RuntimeError):
     """下游令牌的配置或使用错误。"""
+
+# 令牌/设备名字符白名单。历史教训两次：
+# ① U+200E（零宽 LRM）造出"空白名字牌"——审计没法追人；
+# ② 黑名单修了零宽字符后，又被 U+309A（组合半浊音符，渲染成依附在相邻
+#    文字上的小点）+ 全角空格 U+2003/发丝空格 U+200A 穿透（2026-12-13 下午，
+#    同一用户连造三个隐形名令牌）。黑名单永远堵不完，改白名单：
+#    只保留「可见字符 + 普通空格」，其余（组合符号 M*、格式/控制/未分配
+#    C*、分隔符 Z*）一律剔除——善意剔除，剔完什么都不剩才拒绝。
+def _name_char_ok(ch: str) -> bool:
+    if ch == " ":
+        return True
+    return unicodedata.category(ch)[0] not in "MCZ"
+
+
+def clean_token_name(name: object, *, limit: int = 48,
+                     allow_empty: bool = False) -> str:
+    """令牌/设备名规范化：白名单过滤后必须还剩可读内容。
+
+    NFC 先合成（"e"+U+0301 → "é"，别把正常带调文字错杀），再逐字符
+    白名单过滤，折叠连续空白。剔除是善意的（粘贴带进的零宽/花式空格
+    剥掉照收）；剔完什么都不剩才拒绝——那种只有故意才造得出来。
+    """
+    text = unicodedata.normalize("NFC", str(name or ""))
+    cleaned = "".join(ch for ch in text if _name_char_ok(ch))
+    cleaned = " ".join(cleaned.split())   # 折叠连续空白、去首尾
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise TokenError("名称不能是空白或不可见字符")
+    if len(cleaned) > limit:
+        raise TokenError(f"名称过长（最多 {limit} 个字符）")
+    return cleaned
+
+
+def token_label(tok: object) -> str:
+    """reqlog / 用量展示里的令牌标识：`名字#尾4`。
+
+    只按名字归因有歧义：同名令牌跨用户重名，历史上还出现过纯不可见名
+    （U+200E/U+309A 事件）。尾 4 位取 token_id，与审计的 token_hint
+    （…1904）同一口径，reqlog、审计、令牌列表三方一眼能对上。
+    """
+    name = str(getattr(tok, "name", "") or "-")
+    tail = str(getattr(tok, "token_id", "") or "")[-4:]
+    return f"{name}#{tail}" if tail else name
+
+
 
 
 @dataclass
@@ -471,6 +518,13 @@ class TokenPool:
                     "expires_at": t.expires_at,
                     "expired": t.is_expired(),
                     "note": t.note,
+                    # 面板编辑表单要回填的字段：早先漏了 quota/自查/直连/IP 白名单，
+                    # 导致「编辑令牌 → 保存」会把这几项悄悄清成默认值。
+                    "user_id": t.user_id,
+                    "quota_tokens": t.quota_tokens,
+                    "allow_self_query": t.allow_self_query,
+                    "allow_passthrough": t.allow_passthrough,
+                    "ip_allowlist": list(t.ip_allowlist),
                     "usage": asdict(t.usage),
                 }
                 for t in self.tokens

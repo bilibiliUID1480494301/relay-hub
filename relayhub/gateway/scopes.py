@@ -29,6 +29,7 @@ WRITE_SCOPES: dict[str, str] = {
     "tokens": "token:write",
     "users": "role:grant",
     "codes": "token:write",
+    "extern": "config:write",
     "policy": "config:write",
     "settings": "config:write",
     "webui": "config:write",

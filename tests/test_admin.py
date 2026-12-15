@@ -484,3 +484,41 @@ def test_clients_view_distinguishes_app_from_direct_api(tmp_path: Path) -> None:
     assert summary["online"] == 2
     # 排序：最近活跃的在前（direct 5s 前 > app 10s 前）
     assert clients[0]["source"] == "api"
+
+
+def test_admin_session_header_fallback(tmp_path: Path) -> None:
+    """反代吞 Set-Cookie 时，会话 id 必须能从 X-Admin-Session 头带回来。
+
+    登录响应体里也带 session id（前端存 localStorage），之后每个请求
+    用请求头携带——cookie 在就优先用 cookie，不在就走头，零成本兜底。
+    """
+    import threading
+    import urllib.request
+
+    server = AdminServer(("127.0.0.1", 0), tmp_path / "pool.json", token="adm")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        request = urllib.request.Request(
+            base + "/login", data=json.dumps({"token": "adm"}).encode(),
+            method="POST", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            body = json.loads(resp.read())
+        assert body.get("session"), "登录响应体必须带 session id"
+
+        sid = body["session"]
+        # 不带 cookie、只带头 → 能过鉴权
+        request = urllib.request.Request(
+            base + "/api/state", headers={"X-Admin-Session": sid})
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            assert resp.status == 200
+        # 什么凭证都不带 → 401
+        try:
+            urllib.request.urlopen(base + "/api/state", timeout=10)
+            raise AssertionError("应当 401")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+    finally:
+        server.shutdown()
+        server.server_close()

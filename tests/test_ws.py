@@ -135,7 +135,9 @@ def _connect_and_greet(host: str, port: int, path: str, attempts: int = 3):
     根因尚未定位；用重试先把噪声压掉，避免掩盖其它真问题。
     """
     last = None
-    for _ in range(attempts):
+    for attempt in range(attempts):
+        if attempt:
+            print(f"[ws-diag] 第 {attempt + 1} 次重试，上次失败：{last!r}", file=__import__("sys").stderr)
         sock = None
         try:
             sock, status, conn = _ws_client(host, port, path)

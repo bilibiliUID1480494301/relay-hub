@@ -62,3 +62,81 @@
 
 - 管理面「用户」→「兑换码」：`POST /api/codes` 批量生成（数量 × 每张点数），**明文只回显一次**。
 - 用户在 `/panel` 输入 `rhx-…` 兑换，一次性核销，点数即时入账。
+
+## 按模型计价（model_prices）
+
+站点价（`price_in_per_1k` / `price_out_per_1k`）是**一个价对所有模型**。贵模型和
+便宜模型扣一样多显然不对，所以单模型可以单独定价——**绝对单价，点/千 token**：
+
+```json
+"model_prices": {
+  "gpt-6.3-astra":   {"in": 8.0, "out": 40.0, "cache_in": 0.4},
+  "deepseek-v4-pro": {"in": 2.0, "out": 8.0}
+}
+```
+
+配置方式：`PUT /api/settings`（管理面登录后）带上 `model_prices`，dict 或 JSON
+字符串都收；也可以直接改 `users.json`，指纹热加载生效，不用重启。
+
+- **未命中的模型**回落站点价，不会因为漏配一个模型就扣 0。
+- **缓存读**优先级：渠道绝对价 > 模型 `cache_in` > 站点 `cache_read_price_per_1k`
+  > 按 `cache_read_ratio` 比例折算。
+- 分组倍率与分时倍率照旧叠乘，与模型价正交。
+
+### 和 new-api 的差别
+
+new-api 用 `model_ratio`（相对基准价的倍率）+ `completion_ratio` + 分组倍率；
+我们直接写绝对单价。倍率制的基准价一改，所有模型跟着变；绝对价改一个是一个，
+对"只有几个贵模型"的站更好核对，也省一次除法。两者都支持分组与分时。
+
+### 覆盖范围（都传 model，缺一处就等于该路径按统一价扣）
+
+| 路径 | 位置 |
+|---|---|
+| 预扣（chat/messages） | `pre_consume` 前的 `cost_of(..., model=model)` |
+| 普通流式结算 | `_emit_stream` 之后 |
+| 普通非流式结算 | 响应写出前 |
+| **原生 Responses 直连** | `_relay_responses_native`（`test_direct_relay.py` 钉死） |
+
+> 反例提醒：如果某个新路径忘了传 `model=`，扣费会静默退回站点价——不报错、
+> 日志里也看不出来。加新计费路径时先搜 `cost_of(`，确认 `model=` 跟着传。
+
+## 上游成本也能按模型（渠道 model_prices）
+
+渠道原本只有一个 `price_in_per_1k` / `price_out_per_1k`——**一个渠道一个价**。
+但一条渠道常常同时供贵模型和便宜模型（同一个网关既有 glm 也有 gpt-6.3），
+只配一个价，成本报表会把贵模型按便宜价算，利润虚高且没人看得出来。
+
+```json
+{
+  "label": "linkcloud",
+  "protocol": "openai-responses",
+  "price_in_per_1k": 0.5,          // 兜底：未列出的模型用这个
+  "price_out_per_1k": 2.0,
+  "model_prices": {
+    "gpt-6.3-astra":   {"in": 8.0, "out": 40.0, "cache_read": 0.4},
+    "deepseek-v4-pro": {"in": 2.0, "out": 8.0}
+  }
+}
+```
+
+- 命中 `model_prices` 用模型价；未命中回落渠道价。
+- 缓存读：模型 `cache_read` > 渠道 `price_cache_read_per_1k` > 输入价。
+- 长上下文倍率、峰时倍率、`cost_multiplier` 照旧叠加在模型价上。
+- 配置：渠道新增/更新的 API 带 `model_prices`（dict 或 JSON 字符串都收）。
+
+## 两本账：别只填一边
+
+| | 字段 | 位置 | 作用 |
+|---|---|---|---|
+| 下游收入 | `model_prices`（点/千） | users.json / `PUT /api/settings` | 向用户扣多少 |
+| 上游成本 | `model_prices`（$/千） | pool.json / 渠道 API | 实际付给上游多少 |
+
+两边都按模型填，利润报表才有意义：
+
+```
+单模型毛利 = Σ(用户扣点) − Σ(渠道 upstream_cost × cost_multiplier)
+```
+
+只填下游 → 报表里成本恒 0（利润全是假的）；只填上游 → 无法按模型定价，
+贵模型等于被补贴。**新接一个渠道时，两处都要过一遍。**

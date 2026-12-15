@@ -58,6 +58,7 @@ from . import serverstat as serverstat_module
 from . import updater as updater_module
 from .compat import API_COMPAT
 from . import scopes as scope_module
+from . import extern_users as extern_module
 from .. import paths
 from . import atomicio
 from . import audit as audit_module
@@ -82,6 +83,8 @@ from .pool import (
     is_self_reference,
     PROTOCOL_ANTHROPIC,
     PROTOCOL_OPENAI_CHAT,
+    PROTOCOL_GEMINI_API,
+    AUTH_MODE_BEARER,
     STRATEGIES,
     KeyPool,
     PoolError,
@@ -89,6 +92,7 @@ from .pool import (
     key_from_spec,
 )
 from .tokens import DownstreamToken, TokenError, TokenPool, generate_token
+from .tokens import clean_token_name, TokenError
 from .upstream import UpstreamError
 # 外观配置的入参白名单：色值只认十六进制 CSS 颜色；图片只认无引号/空白的
 # http(s) URL。两者都会被原样拼进公网面板的 <style>，这里不收口就是 CSS 注入。
@@ -117,6 +121,10 @@ def _expired(entry: object, now: float) -> bool:
 
 
 SESSION_COOKIE = "rh_admin_session"
+# 反代（nginx 等网关）可能吞掉应用自己发的 Set-Cookie，
+# 只在响应里留它自己的会话 cookie。会话 id 因此必须还能从请求头带回来，
+# 否则「登录成功 → 刷新变回登录页」永远修不好。
+SESSION_HEADER = "X-Admin-Session"
 SESSION_TTL = 86400.0
 
 # 登录页：只在设置了 token 的管理面上出现；回环信任模式直接进面板。
@@ -156,8 +164,10 @@ async function doLogin(){
     body:JSON.stringify({token:(function(){
       var t=document.getElementById('token').value;
       var c=document.getElementById('totp').value.trim();
-      return c ? t+':'+c : t;})()});
-  if(r.ok){location.href='/';return false;}
+      return c ? t+':'+c : t;})()})});
+  if(r.ok){
+    try{var d=await r.json(); if(d&&d.session){localStorage.setItem('rh_sid',d.session);}}catch(e){}
+    location.href='/';return false;}
   document.getElementById('err').textContent = r.status===401 ? 'token 或动态码不正确' : ('登录失败：HTTP '+r.status);
   return false;
 }
@@ -181,8 +191,10 @@ def public_key(key: UpstreamKey, now: float) -> dict[str, Any]:
         "priority": key.priority,
         "group": key.group,
         "model_mapping": key.model_mapping,
+        "model_prices": dict(getattr(key, "model_prices", {}) or {}),
         "label": key.label,
         "protocol": key.protocol,
+        "protocols": list(getattr(key, "protocols", ()) or ()),
         "base_url": key.base_url,
         "models": list(key.models),
         "model_windows": dict(key.model_windows),
@@ -263,6 +275,23 @@ def _parse_model_tokens(text: str) -> tuple[list[str], dict[str, int]]:
         if ctx.strip():
             windows[model_id] = int(ctx)
     return models, windows
+
+
+def _parse_model_prices(raw: Any) -> dict[str, dict[str, float]]:
+    """渠道按模型成本：dict 直接用，JSON 字符串先解析；清洗交给 pool。"""
+    from .pool import _clean_model_costs
+
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            raw = json.loads(text)
+        except ValueError as exc:
+            raise ValueError(f"model_prices 不是合法 JSON：{exc}") from exc
+    return _clean_model_costs(raw)
 
 
 def _parse_mapping_text(text: str) -> dict[str, str] | None:
@@ -420,40 +449,50 @@ class AdminHandler(BaseHTTPRequestHandler):
     # -- 登录会话 ----------------------------------------------------------
 
     def _session_principal(self) -> dict[str, str] | None:
+        sid = ""
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
-            if name != SESSION_COOKIE or not value:
-                continue
-            sessions = self.server.sessions  # type: ignore[attr-defined]
-            entry = sessions.get(value)
-            if entry is None or _expired(entry, time.time()):
-                return None
-            if isinstance(entry, dict):
-                return {
-                    "role": str(entry.get("role") or "owner"),
-                    "user": str(entry.get("user") or ""),
-                    "scopes": list(entry.get("scopes") or []),
-                }
-            return {"role": "owner", "user": "", "scopes": []}   # 旧格式（只有过期时间）
-        return None
+            if name == SESSION_COOKIE and value:
+                sid = value
+                break
+        if not sid:
+            # 反代会吞 Set-Cookie，浏览器改把这个 id 放在请求头里带回来。
+            sid = (self.headers.get(SESSION_HEADER) or "").strip()
+        if not sid:
+            return None
+        sessions = self.server.sessions  # type: ignore[attr-defined]
+        entry = sessions.get(sid)
+        if entry is None or _expired(entry, time.time()):
+            return None
+        if isinstance(entry, dict):
+            return {
+                "role": str(entry.get("role") or "owner"),
+                "user": str(entry.get("user") or ""),
+                "scopes": list(entry.get("scopes") or []),
+            }
+        return {"role": "owner", "user": "", "scopes": []}   # 旧格式（只有过期时间）
 
     def _session_valid(self) -> bool:
         """校验 Cookie 里的会话 id。会话表在 AdminServer 内存里，重启即失效。"""
-        raw = self.headers.get("Cookie", "")
-        for part in raw.split(";"):
+        sid = ""
+        for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
-            if name != SESSION_COOKIE or not value:
-                continue
-            sessions = self.server.sessions  # type: ignore[attr-defined]
-            expires = sessions.get(value)
-            if expires is None:
-                return False
-            if time.time() >= expires:
-                with self.server.session_lock:  # type: ignore[attr-defined]
-                    sessions.pop(value, None)
-                return False
-            return True
-        return False
+            if name == SESSION_COOKIE and value:
+                sid = value
+                break
+        if not sid:
+            sid = (self.headers.get(SESSION_HEADER) or "").strip()
+        if not sid:
+            return False
+        sessions = self.server.sessions  # type: ignore[attr-defined]
+        expires = sessions.get(sid)
+        if expires is None:
+            return False
+        if time.time() >= expires:
+            with self.server.session_lock:  # type: ignore[attr-defined]
+                sessions.pop(sid, None)
+            return False
+        return True
 
     def _start_session(self, role: str = "owner", username: str = "", scopes: list[str] | None = None) -> str:
         """sessions[sid] = {exp, role, user}：会话必须记住「是谁」，否则 RBAC 无从判断。"""
@@ -467,12 +506,17 @@ class AdminHandler(BaseHTTPRequestHandler):
         return sid
 
     def _end_session(self) -> None:
-        raw = self.headers.get("Cookie", "")
-        for part in raw.split(";"):
+        sid = ""
+        for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
             if name == SESSION_COOKIE and value:
-                with self.server.session_lock:  # type: ignore[attr-defined]
-                    self.server.sessions.pop(value, None)  # type: ignore[attr-defined]
+                sid = value
+                break
+        if not sid:
+            sid = (self.headers.get(SESSION_HEADER) or "").strip()
+        if sid:
+            with self.server.session_lock:  # type: ignore[attr-defined]
+                self.server.sessions.pop(sid, None)  # type: ignore[attr-defined]
 
     def _verify_admin_account(self, username: str, password: str) -> dict[str, Any] | None:
         """管理面账号登录：复用用户库的 pbkdf2 校验，只允许 role=admin 的账号。"""
@@ -521,15 +565,19 @@ class AdminHandler(BaseHTTPRequestHandler):
         else:
             self._error(401, "token 或账号密码不正确")
             return
+        # 会话 id 也放进响应体：反代吞 Set-Cookie 时前端仍能把它存下来、
+        # 之后用 X-Admin-Session 头带回来（见 _session_principal）。
+        raw = json.dumps({"session": sid, "role": self.role or "owner",
+                          "user": self.username or ""}, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header(
             "Set-Cookie",
             f"{SESSION_COOKIE}={sid}; HttpOnly; Path=/; SameSite=Strict; Max-Age={int(SESSION_TTL)}",
         )
-        self.send_header("Content-Length", "2")
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(b"{}")
+        self.wfile.write(raw)
 
     def _logout(self) -> None:
         self._end_session()
@@ -706,12 +754,14 @@ class AdminHandler(BaseHTTPRequestHandler):
         read_routes = {
             "/api/clients": self._clients_state,
             "/api/tokens": self._tokens_state,
+            "/api/extern": self._extern_state,
             "/api/users": self._users_state,
             "/api/codes": self._codes_state,
             "/api/requests": self._requests_state,
             "/api/logs/summary": self._logs_summary,
             "/api/usage": self._usage_state,
             "/api/audit": self._audit_state,
+            "/api/audit/export": self._audit_export,
             "/api/plugins": self._plugins_state,
             "/api/toip": self._toip_state,
             "/api/toip/otpauth": self._toip_otpauth,
@@ -784,6 +834,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         known = parts[:2] in (
             ["api", "keys"], ["api", "tokens"],
             ["api", "users"], ["api", "codes"], ["api", "policy"],
+            ["api", "extern"],
             ["api", "newapi"], ["api", "features"], ["api", "probe"], ["api", "pricing"], ["api", "fingerprint"], ["api", "announcement"], ["api", "theme"], ["api", "update"],
             ["api", "export"], ["api", "import"], ["api", "codes"], ["api", "totp"],
             ["api", "events"],
@@ -971,6 +1022,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if parts[:2] == ["api", "codes"]:
             self._handle_codes(method, parts)
             return
+        if parts[:2] == ["api", "extern"]:
+            self._handle_extern(method, parts)
+            return
         if len(parts) == 2:
             if method != "POST":
                 self._error(405, "添加渠道用 POST /api/keys")
@@ -983,6 +1037,12 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._error(405, "拉取价格用 POST /api/keys/<id>/price")
                 return
             self._pull_price(identifier)
+            return
+        if len(parts) == 4 and parts[3] == "models":
+            if method != "POST":
+                self._error(405, "拉取模型清单用 POST /api/keys/<id>/models")
+                return
+            self._fetch_models(identifier)
             return
         if len(parts) == 4 and parts[3] == "probe":
             if method != "POST":
@@ -1023,6 +1083,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "base_url": body.get("base_url"),
                     "api_key": body.get("api_key") or "",
                     "protocol": body.get("protocol") or PROTOCOL_ANTHROPIC,
+                    "protocols": [str(p) for p in (body.get("protocols") or [])],
                     "label": body.get("label"),
                     "models": models,
                     "model_windows": windows,
@@ -1030,6 +1091,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "priority": int(body.get("priority") or 0),
                     "group": str(body.get("group") or "").strip() or "default",
                     "cost_multiplier": float(body.get("cost_multiplier") if body.get("cost_multiplier") not in (None, "") else 1.0),
+                    "model_prices": _parse_model_prices(body.get("model_prices")),
                     "price_in_per_1k": float(body.get("price_in_per_1k") or 0.0),
                     "price_out_per_1k": float(body.get("price_out_per_1k") or 0.0),
                     "price_cache_read_per_1k": float(body.get("price_cache_read_per_1k") or 0.0),
@@ -1083,6 +1145,15 @@ class AdminHandler(BaseHTTPRequestHandler):
                 key.label = wanted
             if body.get("protocol"):
                 key.protocol = str(body["protocol"])
+            if body.get("protocols") is not None:
+                # 附加协议（多选）：空列表 = 清空回单协议。未知协议直接 400，
+                # 不静默过滤——写错协议名却不报错，排障时会以为声明生效了。
+                extra = [str(p).strip() for p in (body["protocols"] or []) if str(p).strip()]
+                bad = [p for p in extra if p not in SUPPORTED_PROTOCOLS]
+                if bad:
+                    self._error(400, f"未知协议：{bad}，可选 {SUPPORTED_PROTOCOLS}")
+                    return
+                key.protocols = tuple(dict.fromkeys(p for p in extra if p != key.protocol))
             if body.get("base_url"):
                 key.base_url = str(body["base_url"]).strip()
             if new_secret:
@@ -1102,6 +1173,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 key.group = str(body["group"] or "").strip() or "default"
             if body.get("cost_multiplier") is not None:
                 key.cost_multiplier = float(body["cost_multiplier"] or 0.0)
+            if body.get("model_prices") is not None:
+                key.model_prices = _parse_model_prices(body.get("model_prices"))
             if body.get("price_in_per_1k") is not None:
                 key.price_in_per_1k = float(body["price_in_per_1k"] or 0.0)
             if body.get("price_out_per_1k") is not None:
@@ -1260,6 +1333,58 @@ class AdminHandler(BaseHTTPRequestHandler):
         model = str(body.get("model") or "") or None
         self._send_json(200, {"label": key.label, **probe_key(key, model, timeout=15.0)})
 
+    def _fetch_models(self, identifier: str) -> None:
+        """POST /api/keys/<id>/models：从上游拉一次模型清单，**只读不写**。
+
+        结果回给面板勾选，绝不直接覆盖渠道的 models——上游清单动辄几百个
+        模型（含 embedding/tts/内测），「对外暴露哪些」必须站长亲自决定，
+        直接覆盖等于把决定权交给上游。出网走 providers 的助手（鉴权头
+        形态/超时/UA 与服务商探测完全一致）。
+        """
+        pool = KeyPool.load(self.pool_path)
+        key = self._find(pool, identifier)
+        if key is None:
+            self._error(404, f"找不到渠道 {identifier}")
+            return
+        if key.protocol not in (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI_CHAT, PROTOCOL_GEMINI_API):
+            self._error(
+                400,
+                f"协议 {key.protocol} 不支持拉模型清单（直通/Responses 通道没有清单语义）",
+            )
+            return
+        if not key.api_key:
+            self._error(400, "该渠道没有保存 api_key，先补上再拉")
+            return
+        base = providers_module._norm_base(key.base_url)
+        # base_url 可能带了版本段（…/v1、…/v1beta），也可能没带——与转发侧
+        # _open 的补段规则保持一致，别把 URL 拼成 /v1/v1/models。
+        versioned = re.search(r"/v\d+[a-z]*$", base, re.I)
+        if key.protocol == PROTOCOL_GEMINI_API:
+            url = base + ("/models" if versioned else "/v1beta/models")
+            auth = "query"
+        elif key.protocol == PROTOCOL_ANTHROPIC:
+            url = base + ("/models" if versioned else "/v1/models")
+            # anthropic 渠道可能配了 auth_mode=bearer（ANTHROPIC_AUTH_TOKEN 风格）
+            auth = "bearer" if key.auth_mode == AUTH_MODE_BEARER else "x-api-key"
+        else:
+            url = base + ("/models" if versioned else "/v1/models")
+            auth = "bearer"
+        try:
+            payload = providers_module._get(url, key.api_key, auth, timeout=15.0)
+            models = providers_module._model_ids(payload)
+        except providers_module.ProbeError as exc:
+            self._error(502, f"拉取失败：{exc}")
+            return
+        if not models:
+            self._error(502, "上游返回了空清单（路径或鉴权可能不对）")
+            return
+        current = set(key.models)
+        self._send_json(200, {
+            "label": key.label,
+            "models": sorted(models),
+            "in_use": sorted(m for m in models if m in current),
+        })
+
     # -- 统一控制台：令牌 / 平台账号 / 请求 / 用量 / 审计 / 任务 ------------
 
     def _tokens_state(self) -> dict[str, Any]:
@@ -1337,9 +1462,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "used": u.used,
                     "group": u.group,
                     "note": u.note,
+                    "scopes": list(getattr(u, "scopes", []) or []),
+                    "extern_source": getattr(u, "extern_source", "") or "",
+                    "extern_uid": getattr(u, "extern_uid", "") or "",
                 }
                 for u in pool.users
             ],
+            "all_scopes": list(scope_module.ALL_SCOPES),
         }
 
     def _codes_state(self) -> dict[str, Any]:
@@ -1426,6 +1555,60 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._error(400, "密码至少 8 位")
                 return
 
+            if "role" in body:
+                # 角色切换守卫：改自己会锁死管理面；把最后一个启用管理员
+                # 降级等于自废武功——都要在完整池上先判定
+                try:
+                    _pool = UserPool.load(self.server.users_path)  # type: ignore[attr-defined]
+                    _target = _pool.get(target) or _pool.find_by_name(target)
+                    new_role = str(body.get("role") or "").strip()
+                    if new_role not in ("user", "vip", "admin"):
+                        raise UserError("未知角色")
+                    actor = str(getattr(self, "username", "") or "")
+                    if actor and _target.username == actor and new_role != _target.role:
+                        raise UserError("不能改自己的角色")
+                    if _target.role == "admin" and new_role != "admin":
+                        if self.role != "owner":
+                            raise UserError("只有站长能改管理员的角色")
+                        admins = [u for u in _pool.users
+                                  if u.role == "admin" and u.enabled
+                                  and u.username != _target.username]
+                        if not admins:
+                            raise UserError("站点至少要保留一个启用的管理员")
+                except UserError as exc:
+                    status = (403 if "只有站长" in str(exc)
+                              else 400 if ("不能" in str(exc) or "至少要保留" in str(exc)
+                                           or "未知角色" in str(exc))
+                              else 404)
+                    self._error(status, str(exc))
+                    return
+
+            if "enabled" in body and not body["enabled"]:
+                # 停用守卫必须在**完整池**上判定（apply 只拿得到单个 user）
+                try:
+                    _pool = UserPool.load(self.server.users_path)  # type: ignore[attr-defined]
+                    _target = _pool.get(target) or _pool.find_by_name(target)
+                except Exception:  # noqa: BLE001 - 读不到池就放行，让后续流程报错
+                    _target = None
+                try:
+                    if _target is not None:
+                        actor = str(getattr(self, "username", "") or "")
+                        if actor and _target.username == actor:
+                            raise UserError("不能停用自己的账号")
+                        if _target.role == "admin":
+                            if self.role != "owner":
+                                raise UserError("只有站长能停用管理员账号")
+                            admins = [u for u in _pool.users
+                                      if u.role == "admin" and u.enabled
+                                      and u.username != _target.username]
+                            if not admins:
+                                raise UserError("站点至少要保留一个启用的管理员")
+                except UserError as exc:
+                    status = (403 if "只有站长" in str(exc)
+                              else 400 if ("不能" in str(exc) or "至少要保留" in str(exc))
+                              else 404)
+                    self._error(status, str(exc))
+                    return
             def apply(user: User) -> None:
                 if "enabled" in body:
                     user.enabled = bool(body["enabled"])
@@ -1450,11 +1633,43 @@ class AdminHandler(BaseHTTPRequestHandler):
                 if new_password:
                     user.password_hash = hash_password(new_password)
                     changes.append("password=重置")
+                if "role" in body:
+                    if user.role != new_role:
+                        user.role = new_role
+                        changes.append(f"role={new_role}")
+                        # 角色变化影响面板可见性：踢掉该账号所有会话，重新登录生效
+                        sessions = self.server.sessions  # type: ignore[attr-defined]
+                        for key in [k for k, v in sessions.items()
+                                    if isinstance(v, dict) and v.get("user") == user.username]:
+                            sessions.pop(key, None)
+                if "scopes" in body:
+                    # 逐项授权只对管理员有意义（admin/viewer 的默认集来自角色）；
+                    # scope 名必须全在 ALL_SCOPES 里——拼错的名字悄悄无效比报错危险
+                    if user.role != "admin":
+                        raise UserError("逐项授权只适用于管理员账号")
+                    wanted = [str(x).strip() for x in (body.get("scopes") or [])]
+                    bad = [x for x in wanted if x not in scope_module.ALL_SCOPES]
+                    if bad:
+                        raise UserError(f"未知权限项：{', '.join(bad)}")
+                    if len(set(wanted)) != len(wanted):
+                        raise UserError("权限项重复")
+                    user.scopes = sorted(set(wanted))
+                    changes.append("scopes=" + ",".join(user.scopes) if user.scopes
+                                   else "scopes=清空")
+                    # 会话里缓存的是登录时的 scopes：改完立刻踢，重新登录生效
+                    sessions = self.server.sessions  # type: ignore[attr-defined]
+                    for key in [k for k, v in sessions.items()
+                                if isinstance(v, dict) and v.get("user") == user.username]:
+                        sessions.pop(key, None)
 
             try:
                 _with_user(apply)
             except UserError as exc:
-                self._error(404, str(exc))
+                status = (403 if "只有站长" in str(exc)
+                          else 400 if ("不能" in str(exc) or "至少要保留" in str(exc)
+                                       or "未知权限项" in str(exc) or "未知角色" in str(exc))
+                          else 404)
+                self._error(status, str(exc))
                 return
             audit_module.record(
                 "user.update", path=self.server.audit_path,  # type: ignore[attr-defined]
@@ -1467,6 +1682,16 @@ class AdminHandler(BaseHTTPRequestHandler):
                 user = pool.get(target) or pool.find_by_name(target)
                 if user is None:
                     raise UserError(f"找不到用户 {target}")
+                actor = str(getattr(self, "username", "") or "")
+                if actor and user.username == actor:
+                    raise UserError("不能删除自己的账号——请让其他管理员操作，或改用令牌登录的站长账号")
+                if user.role == "admin":
+                    if self.role != "owner":
+                        raise UserError("只有站长能删除管理员账号")
+                    admins = [u for u in pool.users
+                              if u.role == "admin" and u.username != user.username]
+                    if not any(u.enabled for u in admins):
+                        raise UserError("站点至少要保留一个启用的管理员")
                 pool.users.remove(user)
                 # 删号即吊销其自建通行证：不留「人已删、票还能接入」的孤儿
                 try:
@@ -1478,7 +1703,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             try:
                 self._mutate_users(remove)
             except UserError as exc:
-                self._error(404, str(exc))
+                # 守卫类错误（不能删自己/最后一个管理员）与"找不到"的 404 分开
+                status = (403 if "只有站长" in str(exc)
+                          else 400 if ("不能" in str(exc) or "至少要保留" in str(exc))
+                          else 404)
+                self._error(status, str(exc))
                 return
             audit_module.record(
                 "user.remove", path=self.server.audit_path,  # type: ignore[attr-defined]
@@ -1494,6 +1723,175 @@ class AdminHandler(BaseHTTPRequestHandler):
             pool = UserPool.load(users_path)
             change(pool)
             pool.save(users_path)
+
+    # -- 外部用户库：源配置 / 连通性测试 / 全量同步 -----------------------
+    def _extern_dir(self) -> Any:
+        """每次按路径新读一份：admin 与网关是两套进程模型，热加载靠文件指纹。"""
+        return extern_module.ExternalDirectory(Path(self.server.extern_path))  # type: ignore[attr-defined]
+
+    def _extern_state(self) -> dict[str, Any]:
+        directory = self._extern_dir()
+        pool = UserPool.load(self.server.users_path)  # type: ignore[attr-defined]
+        shadow = [u for u in pool.users if getattr(u, "extern_source", "")]
+        return {
+            "sources": [src.to_public() for src in directory.sources()],
+            "status": directory.status(),
+            "shadow_users": len(shadow),
+            "modes": list(extern_module.MODES),
+            "methods": list(extern_module.METHODS),
+        }
+
+    def _handle_extern(self, method: str, parts: list[str]) -> None:
+        if parts == ["api", "extern"]:
+            if method == "GET":
+                self._send_json(200, self._extern_state())
+                return
+            if method == "POST":
+                self._extern_save()
+                return
+            self._error(405, "外部用户库只支持 GET 查看 / POST 保存")
+            return
+        if len(parts) != 3:
+            self._error(404, f"未知路径 {self.path.split('?')[0]}")
+            return
+        action = parts[2]
+        if action == "test":
+            if method != "POST":
+                self._error(405, "测试连通性用 POST /api/extern/test")
+                return
+            self._extern_test()
+            return
+        if action == "sync":
+            if method != "POST":
+                self._error(405, "同步用 POST /api/extern/sync")
+                return
+            self._extern_sync()
+            return
+        if method == "DELETE":
+            if not self._extern_dir().delete(action):
+                self._error(404, f"找不到外部源 {action}")
+                return
+            audit_module.record(
+                "extern.delete", path=self.server.audit_path,  # type: ignore[attr-defined]
+                source=action,
+            )
+            self._send_json(200, self._extern_state())
+            return
+        self._error(405, f"{method} 不支持")
+
+    def _extern_save(self) -> None:
+        body = self._read_json() or {}
+        directory = self._extern_dir()
+        source_id = str(body.get("source_id") or "").strip()
+        existing = directory.find(source_id) if source_id else None
+        fields = {
+            key: body[key]
+            for key in body
+            if key in extern_module.Source.__dataclass_fields__  # type: ignore[attr-defined]
+        }
+        if not existing:
+            source_id = source_id or extern_module.new_source_id(str(body.get("label") or ""))
+            fields["source_id"] = source_id
+        # 出站凭据：面板不回显明文，所以「空 = 不改」；要清空得显式 send clear_auth
+        if not str(fields.get("auth_value") or "").strip():
+            fields.pop("auth_value", None)
+            if body.get("clear_auth") and existing:
+                fields["auth_value"] = ""
+        try:
+            merged = asdict(existing) if existing else {}
+            merged.update(fields)
+            merged["source_id"] = source_id
+            source = extern_module.Source.from_dict(merged)
+        except (extern_module.ExternalError, TypeError) as exc:
+            self._error(400, str(exc))
+            return
+        directory.upsert(source)
+        audit_module.record(
+            "extern.save", path=self.server.audit_path,  # type: ignore[attr-defined]
+            source=source.source_id, endpoint=source.endpoint, mode=source.mode,
+        )
+        self._send_json(200, self._extern_state())
+
+    def _extern_test(self) -> None:
+        body = self._read_json() or {}
+        directory = self._extern_dir()
+        source_id = str(body.get("source_id") or "").strip()
+        source = directory.find(source_id)
+        if source is None:
+            self._error(404, f"找不到外部源 {source_id}")
+            return
+        username = str(body.get("username") or "")
+        password = str(body.get("password") or "")
+        if not username or not password:
+            self._error(400, "测试需要 username 与 password")
+            return
+        try:
+            identity = directory.validate_one(source, username, password)
+        except extern_module.ExternalRejected as exc:
+            self._send_json(200, {"ok": True, "passed": False, "reason": str(exc)})
+            return
+        except extern_module.ExternalError as exc:
+            self._error(502, f"外部源不可用：{exc}")
+            return
+        # 只回映射结果，不回密码；identity 里也没有密码
+        self._send_json(200, {"ok": True, **identity.to_dict()})
+
+    def _extern_sync(self) -> None:
+        body = self._read_json() or {}
+        directory = self._extern_dir()
+        source_id = str(body.get("source_id") or "").strip()
+        source = directory.find(source_id)
+        if source is None:
+            self._error(404, f"找不到外部源 {source_id}")
+            return
+        try:
+            rows = directory.fetch_all(source)
+        except extern_module.ExternalError as exc:
+            self._error(502, f"拉取失败：{exc}")
+            return
+        if not rows:
+            # 空列表通常意味着对方改坏了接口 / 分页没配全。照单执行会把
+            # 全部影子账号停用（等于全员被踢），这种「沉默的大面积变更」
+            # 必须由人确认，不能由一次返回决定。
+            self._error(
+                409,
+                "对方返回的用户列表是空的，已跳过同步（避免误停用全部影子账号）；"
+                "确认对方真的没有用户后，请手工处理",
+            )
+            return
+        stats = {"total": len(rows), "created": 0, "updated": 0, "disabled": 0}
+
+        def apply(pool: UserPool) -> None:
+            seen: set[str] = set()
+            for identity in rows:
+                seen.add(identity.user_id)
+                _user, created = user_module.ensure_extern_user(
+                    pool,
+                    source_id=source.source_id,
+                    source_label=source.label,
+                    extern_uid=identity.user_id,
+                    name=identity.name,
+                    group=identity.group,
+                    quota=identity.quota,
+                    enabled=identity.enabled,
+                )
+                stats["created" if created else "updated"] += 1
+                if not identity.enabled:
+                    stats["disabled"] += 1
+            # 源里消失的影子账号只禁用、不删除：删掉会连本地用量与令牌归属一起丢
+            for user in pool.users:
+                if user.extern_source != source.source_id:
+                    continue
+                if user.extern_uid not in seen and user.enabled:
+                    user.enabled = False
+                    stats["disabled"] += 1
+
+        self._mutate_users(apply)
+        audit_module.record(
+            "extern.sync", path=self.server.audit_path,  # type: ignore[attr-defined]
+            source=source.source_id, **stats,
+        )
+        self._send_json(200, {"ok": True, "stats": stats, **self._extern_state()})
 
     def _handle_codes(self, method: str, parts: list[str]) -> None:
         if method == "POST" and len(parts) == 3 and parts[2] == "destroy":
@@ -1545,9 +1943,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body is None:
                 return
-            name = str(body.get("name") or "").strip()
-            if not name:
-                self._error(400, "缺少设备名 name")
+            try:
+                name = clean_token_name(body.get("name"))
+            except TokenError as exc:
+                self._error(400, str(exc))
                 return
             models = [m.strip() for m in str(body.get("models_text") or "").split(",") if m.strip()]
             ip_allow = [
@@ -1565,6 +1964,12 @@ class AdminHandler(BaseHTTPRequestHandler):
                 days = max(0, int(body.get("days") or 0))
             except (TypeError, ValueError):
                 self._error(400, "rpm / daily_requests / days 必须是非负整数")
+                return
+            # 令牌绑定用户（users.py 体系）：绑定后该令牌的消费计入该用户余额。
+            # 空串 = 无主设备令牌（现状默认）。给错了人就是计费事故，所以必须先验存在。
+            user_id = str(body.get("user_id") or "").strip()
+            if user_id and UserPool.load(self.server.users_path).get(user_id) is None:  # type: ignore[attr-defined]
+                self._error(400, f"用户不存在：{user_id}")
                 return
             secret = generate_token()
             pool = TokenPool.load(tokens_path)
@@ -1586,6 +1991,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                         note=str(body.get("note") or ""),
                         group=str(body.get("group") or "default"),
                         channel_group=str(body.get("channel_group") or ""),
+                        user_id=user_id,
                     )
                 )
             except TokenError as exc:
@@ -1655,6 +2061,15 @@ class AdminHandler(BaseHTTPRequestHandler):
                 # 用户分组：决定下游倍率与模型可见性，同样热改。
                 record.group = str(body["group"] or "").strip() or "default"
                 changed.append(f"group={record.group}")
+            if "user_id" in body:
+                # 所属用户：改绑/解绑（空串 = 无主）。绑定后消费计入该用户余额，
+                # 所以改绑前同样先验存在——写错 user_id 等于把账记到幽灵头上。
+                wanted = str(body["user_id"] or "").strip()
+                if wanted and UserPool.load(self.server.users_path).get(wanted) is None:  # type: ignore[attr-defined]
+                    self._error(400, f"用户不存在：{wanted}")
+                    return
+                record.user_id = wanted
+                changed.append(f"user_id={wanted or '(无主)'}")
             if "models_text" in body:
                 # 模型白名单：空 = 不限；逗号分隔（与创建接口同形）。
                 record.models = tuple(
@@ -1767,6 +2182,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         token_filter = (query.get("token") or [""])[0]
         model_filter = (query.get("model") or [""])[0]
         ident_user_filter = (query.get("ident_user") or [""])[0]
+        rid_filter = (query.get("req_id") or [""])[0].strip()
         if token_filter:
             entries = [e for e in entries if e.get("token") == token_filter]
         if model_filter:
@@ -1780,6 +2196,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 or needle in str(e.get("ident_did") or "").lower()
                 or needle in str(e.get("ident_dev") or "").lower()
             ]
+        if rid_filter:
+            # 请求 id 精确匹配：客户端贴着错误体里的 request_id 来对账
+            entries = [e for e in entries if e.get("req_id") == rid_filter]
         return {"path": str(self.server.requests_log_path), "entries": entries[-limit:]}  # type: ignore[attr-defined]
 
     def _clients_state(self) -> dict[str, Any]:
@@ -2322,6 +2741,23 @@ class AdminHandler(BaseHTTPRequestHandler):
             request_id=str(body.get("request_id") or "").strip(),
         )
         self._send_json(200, {"ok": True, "result": result})
+
+    def _audit_export(self) -> None:
+        """操作审计整文件下载（JSONL）。文件是 0600 明文，别转发到不可信的地方。"""
+        from pathlib import Path
+        path = getattr(self.server, "audit_path", None)
+        if path is None or not Path(path).exists():
+            self._error(404, "本站还没有审计文件")
+            return
+        raw = Path(path).read_bytes()
+        filename = "relayhub-audit-%s.jsonl" % time.strftime("%Y%m%d-%H%M%S")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header(
+            "Content-Disposition", 'attachment; filename="%s"' % filename)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def _audit_state(self) -> dict[str, Any]:
         query = parse_qs(urlsplit(self.path).query)
@@ -2877,6 +3313,8 @@ class AdminServer(ThreadingHTTPServer):
         audit_path: Path | None = None,
         tokens_path: Path | None = None,
         requests_log_path: Path | None = None,
+        users_path: Path | None = None,
+        extern_path: Path | None = None,
         plugin_log_home: Path | None = None,
         toip_station_path: Path | None = None,
         toip_tickets_path: Path | None = None,
@@ -2912,7 +3350,10 @@ class AdminServer(ThreadingHTTPServer):
         # 控制台改完网关下一请求即生效（PolicyStore 指纹热加载）
         self.policy = PolicyStore(paths.policy_path())
         # 用户体系（公网用户/额度/兑换码）。users.json 不存在 = 未开放注册的空池。
-        self.users_path = paths.users_path()
+        # 可注入：令牌绑定 user_id 的校验、用户清单都读它（测试要隔离到 tmp）。
+        self.users_path = users_path or paths.users_path()
+        # 外部用户库源配置（只读取展示与编辑；登录链路的校验在网关侧）。
+        self.extern_path = extern_path or paths.extern_users_path()
         self.redeem_store = RedeemStore(paths.redeem_codes_path())
         self.user_lock = threading.Lock()
         # 登录会话表（内存态）：重启即全体下线——对管理面是特性不是缺陷
@@ -3026,209 +3467,166 @@ PAGE_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__SITE__ · 控制台</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M9 23V9h5l9 9v5h-5l-9-9v9z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
-:root{--bg:#F7F6F3;--panel:#FFFFFF;--fg:#26215C;--muted:#5F5E5A;--line:#E3E1DA;
---accent:#185FA5;--accent-soft:#E6F1FB;--ok:#0F6E56;--ok-soft:#E1F5EE;--warn:#854F0B;
---warn-soft:#FAEEDA;--bad:#A32D2D;--bad-soft:#FCEBEB}
-@media(prefers-color-scheme:dark){:root{--bg:#1B1B19;--panel:#242422;--fg:#E8E6E0;
---muted:#A5A29A;--line:#3A3A37;--accent:#85B7EB;--accent-soft:#1E2A38;--ok:#5DCAA5;
---ok-soft:#122A22;--warn:#EF9F27;--warn-soft:#33260E;--bad:#F09595;--bad-soft:#331A1A}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);
-font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif}
-.wrap{max-width:1240px;margin:0 auto;padding:24px 20px 60px}
-.wrap{display:grid;grid-template-columns:200px minmax(0,1fr);column-gap:20px;
-align-items:start}
-header{grid-column:1/-1}
-#tabs{grid-column:1;grid-row:2;display:flex;flex-direction:column;gap:2px;
-position:sticky;top:16px;height:max-content;padding:6px;border:1px solid var(--line);
-border-radius:12px;background:var(--panel)}
-#tabs button{width:100%;text-align:left;background:transparent;border:1px solid transparent;
-color:var(--fg);border-radius:8px;padding:8px 10px;display:flex;align-items:center;gap:8px}
-#tabs button:hover{background:var(--accent-soft);opacity:1}
-#tabs button.active{background:var(--accent-soft);color:var(--accent);font-weight:500}
-.pane{grid-column:2;grid-row:2;min-width:0}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:0 0 auto}
-.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}
-@media(max-width:820px){
-  .wrap{grid-template-columns:minmax(0,1fr);padding:14px}
-  #tabs{grid-column:1;grid-row:auto;flex-direction:row;flex-wrap:wrap;position:static;
-        gap:4px;padding:6px}
-  #tabs button{width:auto;flex:1 1 30%;justify-content:center;text-align:center;
-               font-size:12.5px;padding:0 8px}
-  .pane{grid-column:1;grid-row:auto}
-  /* 管理面表格多且宽：窄屏让面板自己横向滚动 */
-  .panel{overflow-x:auto}
-  .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .row{gap:8px}
-  .row label{flex:1 1 100%}
-  .mgrid{grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}
-}
-
-header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:18px}
-h1{font-size:15px;font-weight:500;margin:0}
-h2{font-size:14px;font-weight:500;margin:0 0 12px}
-.meta{color:var(--muted);font-size:12px;font-family:ui-monospace,Consolas,monospace}
-.spacer{flex:1}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
-padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(38,33,92,.04)}
-.cards{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
-padding:12px 16px;min-width:132px;transition:box-shadow .15s ease,transform .15s ease}
-.card:hover{box-shadow:0 3px 10px rgba(38,33,92,.10);transform:translateY(-1px)}
-.card b{display:block;font-size:19px;font-weight:500;margin-top:2px}
-.card span{color:var(--muted);font-size:12px}
-.row{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
-label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
-input,select,textarea{background:var(--bg);color:var(--fg);border:1px solid var(--line);
-border-radius:8px;padding:6px 9px;font:inherit;min-width:120px}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
-.grid .wide{grid-column:1/-1}
-button{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent);
-border-radius:8px;padding:6px 12px;font:inherit;cursor:pointer;transition:opacity .12s ease}
-button:hover{opacity:.82}
-button.ghost{background:transparent;border-color:var(--line);color:var(--muted)}
-button.danger{background:var(--bad-soft);border-color:var(--bad);color:var(--bad)}
-button[disabled]{opacity:.45;cursor:not-allowed}
-table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);
-vertical-align:top;font-size:12px}
-th{color:var(--muted);font-weight:500;white-space:nowrap}
-td.mono,.mono{font-family:ui-monospace,Consolas,monospace}
-tbody tr{transition:background .12s ease}
-tbody tr:hover{background:var(--accent-soft)}
-tr:last-child td{border-bottom:none}
-.tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;white-space:nowrap}
-.t-ok{background:var(--ok-soft);color:var(--ok)}
-.t-warn{background:var(--warn-soft);color:var(--warn)}
-.t-bad{background:var(--bad-soft);color:var(--bad)}
-.t-off{background:var(--bg);color:var(--muted)}
-.ops{display:flex;gap:6px;flex-wrap:wrap}
-.ops button{padding:3px 9px;font-size:12px}
-.hint{color:var(--muted);font-size:12px;margin:10px 0 0}
-.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
-.tabs button{border-radius:999px}
-.tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
-.pane{display:none}
-#toast{position:sticky;bottom:12px;margin-top:14px;padding:10px 14px;border-radius:8px;
-display:none;border:1px solid var(--line);background:var(--panel)}
-#toast.ok{border-color:var(--ok);color:var(--ok)}
-#toast.err{border-color:var(--bad);color:var(--bad)}
-.err{color:var(--bad);font-size:11px;max-width:280px;word-break:break-word}
-.t-app{background:var(--accent-soft);color:var(--accent);font-weight:600}
-.t-api{background:var(--bg);color:var(--muted);border:1px solid var(--line)}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:baseline}
-.dot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
-.dot.off{background:var(--line)}
-.tabs .gap{width:12px;flex:none}
-/* ---- 视觉统一覆盖层：把配色/字号/控件/表格拉齐到与桌面控制台一致 ----
-   只覆盖表现，不动任何结构；旧规则仍在，靠后面的优先级覆盖。 */
 :root{
   --bg:#f6f7f9; --panel:#ffffff; --fg:#111827; --muted:#6b7280; --line:#e5e7eb;
   --accent:#2563eb; --accent-soft:#eff4ff;
   --ok:#16815a; --ok-soft:#e8f6ef; --warn:#b5770a; --warn-soft:#fdf3e2;
   --bad:#c0392b; --bad-soft:#fdeceb;
-  --r-sm:6px; --r-md:9px; --r-lg:12px; --ctl:34px;
+  --r-sm:6px; --r-md:8px; --r-lg:12px; --ctl:34px;
 }
 @media(prefers-color-scheme:dark){
-  :root{ --bg:#101113; --panel:#17181b; --fg:#e8e8ea; --muted:#9aa1ab; --line:#2a2c30;
-         --accent:#5b8def; --accent-soft:#1a2333;
-         --ok:#3fae83; --ok-soft:#12261f; --warn:#d79a2b; --warn-soft:#2a2113;
-         --bad:#e06c5f; --bad-soft:#2b1817; }
+  :root{--bg:#101113;--panel:#17181b;--fg:#e8e8ea;--muted:#9aa1ab;--line:#2a2c30;
+    --accent:#5b8def;--accent-soft:#1a2333;--ok:#3fae83;--ok-soft:#12261f;
+    --warn:#d79a2b;--warn-soft:#2a2113;--bad:#e06c5f;--bad-soft:#2b1817;}
 }
-body{ background:var(--bg); color:var(--fg);
-      font:13.5px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;
-      -webkit-font-smoothing:antialiased; }
-.wrap{ max-width:1320px; padding:20px 22px 56px; column-gap:18px;
-       grid-template-columns:196px minmax(0,1fr); }
-header{ margin-bottom:16px; align-items:center; }
-h1{ font-size:16px; font-weight:600; letter-spacing:.2px; }
-h2{ font-size:13.5px; font-weight:600; margin:0 0 10px; letter-spacing:.2px; }
-.meta{ font-size:11.5px; }
-
-/* 侧栏导航 */
-#tabs{ padding:6px; border-radius:var(--r-lg); background:var(--panel);
-       border:1px solid var(--line); gap:2px; }
-#tabs button{ height:32px; padding:0 10px; border-radius:var(--r-md); font-size:13px;
-              color:var(--muted); border:0; transition:background .12s,color .12s; }
-#tabs button:hover{ background:var(--line); color:var(--fg); opacity:1; }
-#tabs button.active{ background:var(--accent-soft); color:var(--accent); font-weight:600; }
-
-/* 面板与卡片 */
-.panel{ background:var(--panel); border:1px solid var(--line); border-radius:var(--r-lg);
-        padding:16px; margin-bottom:12px; box-shadow:none; }
-.card{ border-radius:var(--r-lg); box-shadow:none; }
-.cards{ gap:10px; }
-
-/* 控件统一高度 */
-input,select,button,textarea{
-  font:inherit; font-size:13px; color:inherit; height:var(--ctl);
-  border:1px solid var(--line); border-radius:var(--r-md); background:var(--panel);
-  padding:0 10px; transition:border-color .12s,box-shadow .12s;
-}
-textarea{ height:auto; padding:8px 10px; line-height:1.55; }
-input:focus,select:focus,textarea:focus{
-  outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
-button{ cursor:pointer; padding:0 12px; }
-button:hover{ border-color:var(--muted); opacity:1; }
-button.primary,.btn-primary{ background:var(--accent); border-color:var(--accent); color:#fff; }
-button.primary:hover{ filter:brightness(1.06); }
-button.ghost{ background:transparent; }
-button.danger{ color:var(--bad); border-color:var(--bad); }
-
-/* 表格：去掉竖线，弱化表头，行悬停 */
-table{ width:100%; border-collapse:collapse; font-size:12.5px; }
-th{ text-align:left; font-weight:600; font-size:11.5px; color:var(--muted);
-    padding:7px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
-td{ padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
-tbody tr:hover td{ background:var(--accent-soft); }
-.mono,td.mono{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
-
-/* 标签 / 徽标 */
-.tag{ display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px;
-      border:1px solid var(--line); color:var(--muted); line-height:1.7; }
-.t-on,.t-ok{ color:var(--ok); border-color:var(--ok); background:var(--ok-soft); }
-.t-off,.t-bad{ color:var(--bad); border-color:var(--bad); background:var(--bad-soft); }
-.t-warn{ color:var(--warn); border-color:var(--warn); background:var(--warn-soft); }
-.chip2{ border-radius:999px; padding:1px 8px; color:var(--muted); }
-
-/* 模型广场卡片 */
-.mgrid{ display:grid; gap:12px; grid-template-columns:repeat(auto-fill,minmax(252px,1fr)); }
-.mcard{ position:relative; border-radius:var(--r-lg); padding:0; background:var(--panel);
-        border:1px solid var(--line); overflow:hidden;
-        transition:border-color .14s, box-shadow .14s, transform .14s; }
-.mcard:hover{ border-color:var(--accent); box-shadow:0 6px 18px rgba(37,99,235,.10);
-              transform:translateY(-1px); }
-.mcard .mbody{ padding:13px 14px 12px; display:flex; flex-direction:column; gap:10px; }
-.mhead{ display:flex; align-items:center; gap:10px; min-width:0; }
-.micon.img{ object-fit:contain; background:#fff; padding:3px; }
-.micon{ width:32px; height:32px; border-radius:9px; font-size:13.5px; letter-spacing:0;
-        display:flex; align-items:center; justify-content:center; color:#fff; font-weight:600;
-        flex:0 0 auto; box-shadow:inset 0 0 0 1px rgba(255,255,255,.18); }
-.mname{ font-size:13.5px; font-weight:600; line-height:1.35; }
-.msub{ font-size:11.5px; color:var(--muted); line-height:1.4; }
-.mchips{ display:flex; flex-wrap:wrap; gap:4px; }
-.chip2{ font-size:11px; color:var(--muted); background:var(--bg);
-        border:1px solid var(--line); border-radius:6px; padding:0 6px; line-height:1.7; }
-.mprice{ display:flex; gap:14px; align-items:baseline; padding-top:9px;
-         border-top:1px solid var(--line); font-variant-numeric:tabular-nums; }
-.mprice .k{ font-size:11px; color:var(--muted); margin-right:4px; }
-.mprice .v{ font-size:13.5px; font-weight:600; }
-.mprice .u{ font-size:10.5px; color:var(--muted); margin-left:2px; }
-.mstats{ display:flex; gap:0; margin-top:2px; font-variant-numeric:tabular-nums; }
-.mstats > div{ flex:1; min-width:0; padding-right:8px; }
-.mstats > div + div{ border-left:1px solid var(--line); padding-left:8px; }
-.mstats b{ display:block; font-size:13px; font-weight:600; line-height:1.3; }
-.mstats span{ font-size:10.5px; color:var(--muted); }
-.mstats.empty{ font-size:11.5px; color:var(--muted); padding-top:2px; }
-.mdot{ width:7px; height:7px; border-radius:50%; flex:0 0 auto; }
-
-/* 窄屏兜底：必须放在皮肤之后，否则 .wrap 的 196px 栅格会把早先的媒体查询顶掉 */
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:13.5px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased}
+.wrap{max-width:1320px;margin:0 auto;padding:20px 22px 56px;display:grid;
+  grid-template-columns:200px minmax(0,1fr);column-gap:18px;align-items:start}
+header{grid-column:1/-1;display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  margin-bottom:16px}
+h1{font-size:16px;font-weight:600;letter-spacing:.2px;margin:0}
+h2{font-size:13.5px;font-weight:600;margin:0 0 10px;letter-spacing:.2px}
+h3{font-size:13px;font-weight:600;margin:14px 0 8px;letter-spacing:.2px}
+.meta{color:var(--muted);font-size:11.5px;font-family:ui-monospace,Consolas,monospace}
+.spacer{flex:1}
+.pane{grid-column:2;grid-row:2;min-width:0;display:none}
+#tabs{grid-column:1;grid-row:2;display:flex;flex-direction:column;gap:2px;
+  position:sticky;top:16px;height:max-content;padding:6px;border:1px solid var(--line);
+  border-radius:var(--r-lg);background:var(--panel)}
+#tabs button{width:100%;height:32px;padding:0 10px;border-radius:var(--r-md);
+  font-size:13px;text-align:left;background:transparent;border:1px solid transparent;
+  color:var(--muted);display:flex;align-items:center;gap:8px;
+  transition:background .12s,color .12s}
+#tabs button:hover{background:var(--line);color:var(--fg);opacity:1;filter:none}
+#tabs button.active{background:var(--accent-soft);color:var(--accent);font-weight:600;
+  border-color:transparent}
+.nav-group{font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--muted);
+  padding:10px 10px 4px;user-select:none}
+.nav-group:first-child{padding-top:4px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:0 0 auto;
+  background:var(--muted)}
+.dot.ok,.dot.on{background:var(--ok)}
+.dot.warn{background:var(--warn)}
+.dot.bad{background:var(--bad)}
+.dot.off{background:var(--line)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);
+  padding:16px;margin-bottom:12px;box-shadow:none;min-width:0}
+details.panel>summary{cursor:pointer;font-size:13.5px;font-weight:600;list-style:none;
+  display:flex;align-items:center;gap:8px;color:var(--fg);user-select:none}
+details.panel>summary::-webkit-details-marker{display:none}
+details.panel>summary::before{content:"\25B8";color:var(--muted);font-size:11px;
+  transition:transform .12s}
+details.panel[open]>summary::before{transform:rotate(90deg)}
+details.panel>summary h2{display:inline;margin:0}
+details.panel[open]>summary{margin-bottom:12px}
+details.panel h3{margin-top:16px}
+details.panel h3:first-of-type{margin-top:4px}
+.cards{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);
+  padding:12px 16px;min-width:132px;transition:box-shadow .15s,transform .15s}
+.card:hover{box-shadow:0 4px 12px rgba(37,99,235,.08);transform:translateY(-1px)}
+.card b{display:block;font-size:19px;font-weight:600;margin-top:2px}
+.card span{color:var(--muted);font-size:12px}
+.row{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+.toolbar{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-md);
+  padding:10px 12px;margin-bottom:10px;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.grid .wide{grid-column:1/-1}
+.field-inline{display:flex;gap:8px;align-items:flex-end}
+.field-inline label{flex:1;min-width:0}
+.field-inline button{flex:none}
+label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
+label.check{flex-direction:row;align-items:center;gap:6px;color:var(--fg)}
+.warn-text{color:var(--warn)}
+input,select,textarea{background:var(--panel);color:var(--fg);border:1px solid var(--line);
+  border-radius:var(--r-md);padding:0 10px;height:var(--ctl);font:inherit;font-size:13px;
+  min-width:120px;transition:border-color .12s,box-shadow .12s}
+textarea{height:auto;padding:8px 10px;line-height:1.55}
+input[type=checkbox],input[type=radio]{height:auto;min-width:auto;width:auto;padding:0}
+select[multiple]{height:auto;padding:4px 6px;min-height:80px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);
+  box-shadow:0 0 0 3px var(--accent-soft)}
+button{height:var(--ctl);padding:0 12px;cursor:pointer;font:inherit;font-size:13px;
+  border-radius:var(--r-md);border:1px solid var(--accent);background:var(--accent);
+  color:#fff;transition:filter .12s,opacity .12s;white-space:nowrap}
+button:hover{filter:brightness(1.06)}
+button.ghost{background:transparent;border-color:var(--line);color:var(--fg)}
+button.ghost:hover{border-color:var(--muted);filter:none}
+button.danger{background:var(--bad-soft);border-color:var(--bad);color:var(--bad)}
+button.primary,.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button[disabled]{opacity:.45;cursor:not-allowed}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;font-weight:600;font-size:11.5px;color:var(--muted);
+  padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+tbody tr{transition:background .12s}
+tbody tr:hover td{background:var(--accent-soft)}
+tr:last-child td{border-bottom:none}
+.mono,td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.ops{display:flex;gap:6px;flex-wrap:wrap}
+.ops button{height:26px;padding:0 9px;font-size:12px};background:transparent;border-color:var(--line);color:var(--accent)}
+.ops button:hover{border-color:var(--accent);background:var(--accent-soft);filter:none}
+.ops button.danger{background:transparent;border-color:var(--bad);color:var(--bad)}
+.ops button.danger:hover{background:var(--bad-soft)}
+.tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;
+  border:1px solid var(--line);color:var(--muted);line-height:1.7;white-space:nowrap}
+.t-ok,.t-on{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
+.t-warn{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
+.t-bad,.t-err{color:var(--bad);border-color:var(--bad);background:var(--bad-soft)}
+.t-off{color:var(--muted);border-color:var(--line);background:var(--bg)}
+.t-app{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.t-api{background:var(--bg);color:var(--muted);border:1px solid var(--line)}
+.hint{color:var(--muted);font-size:12px;margin:10px 0 0}
+.muted{color:var(--muted)}
+.err{color:var(--bad);font-size:11.5px;max-width:320px;word-break:break-word}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+.tabs .gap{width:12px;flex:none}
+#toast{grid-column:1/-1;justify-self:stretch;width:100%;position:sticky;bottom:12px;margin-top:14px;padding:10px 14px;
+  border-radius:var(--r-md);display:none;border:1px solid var(--line);
+  background:var(--panel);font-size:12.5px}
+#toast.ok{border-color:var(--ok);color:var(--ok)}
+#toast.err{border-color:var(--bad);color:var(--bad)}
+.mgrid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(252px,1fr))}
+.mcard{position:relative;border-radius:var(--r-lg);padding:0;background:var(--panel);
+  border:1px solid var(--line);overflow:hidden;
+  transition:border-color .14s,box-shadow .14s,transform .14s}
+.mcard:hover{border-color:var(--accent);box-shadow:0 6px 18px rgba(37,99,235,.10);
+  transform:translateY(-1px)}
+.mcard .mbody{padding:13px 14px 12px;display:flex;flex-direction:column;gap:10px}
+.mhead{display:flex;align-items:center;gap:10px;min-width:0}
+.micon{width:32px;height:32px;border-radius:9px;font-size:13.5px;letter-spacing:0;
+  display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600;
+  flex:0 0 auto;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18)}
+.micon.img{object-fit:contain;background:#fff;padding:3px}
+.mname{font-size:13.5px;font-weight:600;line-height:1.35;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msub{font-size:11.5px;color:var(--muted);line-height:1.4;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mchips{display:flex;flex-wrap:wrap;gap:4px}
+.chip2{font-size:11px;color:var(--muted);background:var(--bg);
+  border:1px solid var(--line);border-radius:6px;padding:0 6px;line-height:1.7}
+.mprice{display:flex;gap:14px;align-items:baseline;padding-top:9px;
+  border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.mprice .k{font-size:11px;color:var(--muted);margin-right:4px}
+.mprice .v{font-size:13.5px;font-weight:600}
+.mprice .u{font-size:10.5px;color:var(--muted);margin-left:2px}
+.mstats{display:flex;gap:0;margin-top:2px;font-variant-numeric:tabular-nums}
+.mstats>div{flex:1;min-width:0;padding-right:8px}
+.mstats>div+div{border-left:1px solid var(--line);padding-left:8px}
+.mstats b{display:block;font-size:13px;font-weight:600;line-height:1.3}
+.mstats span{font-size:10.5px;color:var(--muted)}
+.mstats.empty{font-size:11.5px;color:var(--muted);padding-top:2px}
+.mdot{width:7px;height:7px;border-radius:50%;flex:0 0 auto}
 @media(max-width:820px){
   .wrap.wrap{grid-template-columns:minmax(0,1fr);padding:14px}
-  #tabs{position:static;flex-direction:row;flex-wrap:wrap;gap:4px}
+  #tabs{grid-column:1;grid-row:auto;position:static;flex-direction:row;flex-wrap:wrap;
+    gap:4px;padding:6px}
   #tabs button{width:auto;flex:1 1 30%;justify-content:center;text-align:center;
-               font-size:12px;padding:0 6px}
+    font-size:12px;padding:0 6px}
+  .nav-group{flex:1 1 100%;padding:6px 4px 2px}
   .pane{grid-column:1;grid-row:auto;min-width:0}
   .panel{overflow-x:auto;min-width:0}
   .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -3248,27 +3646,27 @@ tbody tr:hover td{ background:var(--accent-soft); }
   <h1 id="site-h1">__SITE__ · 控制台</h1>
   <div class="meta" id="meta"></div>
   <div class="spacer"></div>
-  <label style="flex-direction:row;align-items:center;gap:6px">
+  <label class="check">
     <input type="checkbox" id="auto" checked style="min-width:auto"> 自动刷新
   </label>
   <button class="ghost" id="refresh">刷新</button>
 </header>
 
 <nav class="tabs" id="tabs">
-  <button data-tab="clients">客户端</button>
-  <span class="gap"></span>
+  <div class="nav-group">接入</div>
   <button data-tab="pool" class="active">渠道</button>
   <button data-tab="models">模型</button>
   <button data-tab="tokens">下游令牌</button>
   <button data-tab="policy">接入策略</button>
-  <span class="gap"></span>
-  <span class="gap"></span>
+  <button data-tab="clients">客户端</button>
+  <div class="nav-group">用户与计费</div>
   <button data-tab="users">用户</button>
-  <span class="gap"></span>
+  <button data-tab="extern">外部用户库</button>
   <button data-tab="requests">请求</button>
   <button data-tab="usage">用量</button>
   <button data-tab="newapi">账单</button>
   <button data-tab="plugins">插件</button>
+  <div class="nav-group">系统</div>
   <button data-tab="toip">动态口令</button>
   <button data-tab="theme">外观</button>
   <button data-tab="server">服务器</button>
@@ -3276,12 +3674,21 @@ tbody tr:hover td{ background:var(--accent-soft); }
 </nav>
 
 <div class="pane" id="pane-server" style="display:none">
+
+<section class="panel">
+  <h2>服务器状态</h2>
+  <p class="hint">进程与机器概况。内存细节需要服务端装 psutil，没有则显示「不可用」而不是 0。</p>
+  <div style="overflow-x:auto"><table>
+    <thead><tr><th>项</th><th>值</th></tr></thead><tbody id="sv-rows"></tbody>
+  </table></div>
+</section>
+
 <section class="panel">
   <h2>邮件服务（SMTP）</h2>
   <p class="hint">用于注册验证码与密码找回。未配置时注册仍走「不限/兑换码」流程，
   面板会明确提示「本站未开启邮件服务」，不会假装已发送。</p>
   <div class="row">
-    <label style="flex:0 0 auto"><input type="checkbox" id="ml-enabled" style="height:auto"> 启用邮件服务</label>
+    <label class="check"><input type="checkbox" id="ml-enabled" style="height:auto"> 启用邮件服务</label>
     <label>服务器 <input id="ml-host" placeholder="smtp.example.com"></label>
     <label style="flex:0 0 110px">端口 <input id="ml-port" type="number" value="465"></label>
     <label>加密 <select id="ml-tls">
@@ -3308,8 +3715,9 @@ tbody tr:hover td{ background:var(--accent-soft); }
   </div>
   <p class="hint" id="ml-msg"></p>
 </section>
+
 <section class="panel" style="border-color:#d97706">
-  <h2 style="color:#b45309">站间直通（危险）</h2>
+  <h2 class="warn-text">站间直通（危险）</h2>
   <p class="hint" id="pr-warn">配对站点可以把本站当作其上游出口：对端发来的请求会落到的本地上游，
   流量与内容责任在本站。下游令牌无法调用该端点，调用方必须持有配对令牌。</p>
   <div style="overflow-x:auto"><table>
@@ -3318,12 +3726,13 @@ tbody tr:hover td{ background:var(--accent-soft); }
   </table></div>
   <p class="hint">每次直通都记审计 <code>peer.forward</code>（对端、方言、路径、状态、字节数、来源 IP）。</p>
 </section>
+
 <section class="panel">
   <h2>请求安全检测（默认关闭）</h2>
   <p class="hint">正则与模型判定都会误伤正常请求，所以默认关。开关与规则都在你手里。
   直通路径只能用正则（拿不到消息体结构），这一点已在文档写明。</p>
   <div class="row">
-    <label style="flex:0 0 auto"><input type="checkbox" id="gd-enabled" style="height:auto"> 启用</label>
+    <label class="check"><input type="checkbox" id="gd-enabled" style="height:auto"> 启用</label>
     <label>命中动作 <select id="gd-action">
       <option value="block">拦截（403）</option><option value="flag">仅记录</option>
     </select></label>
@@ -3335,25 +3744,19 @@ tbody tr:hover td{ background:var(--accent-soft); }
     </label>
   </div>
   <div class="row">
-    <label style="flex:0 0 auto"><input type="checkbox" id="gd-model-on" style="height:auto"> 启用轻量模型判定</label>
+    <label class="check"><input type="checkbox" id="gd-model-on" style="height:auto"> 启用轻量模型判定</label>
     <label style="flex:1 1 240px">接口地址 <input id="gd-endpoint" placeholder="https://…/classify"></label>
     <label>模型名 <input id="gd-model" placeholder="guard"></label>
   </div>
   <div class="row">
     <label>密钥 <input id="gd-key" type="password" placeholder="留空 = 不修改"></label>
     <label style="flex:0 0 120px">超时(秒) <input id="gd-timeout" type="number" min="0.5" max="15" step="0.5" value="3"></label>
-    <label style="flex:0 0 auto"><input type="checkbox" id="gd-failopen" style="height:auto" checked> 检测失败时放行</label>
+    <label class="check"><input type="checkbox" id="gd-failopen" style="height:auto" checked> 检测失败时放行</label>
   </div>
   <div class="row"><button id="gd-save">保存</button><button class="ghost" id="gd-load">读取当前</button></div>
   <p class="hint" id="gd-msg"></p>
 </section>
-<section class="panel">
-  <h2>服务器状态</h2>
-  <p class="hint">进程与机器概况。内存细节需要服务端装 psutil，没有则显示「不可用」而不是 0。</p>
-  <div style="overflow-x:auto"><table>
-    <thead><tr><th>项</th><th>值</th></tr></thead><tbody id="sv-rows"></tbody>
-  </table></div>
-</section>
+
 </div>
 
 <div class="pane" id="pane-clients" style="display:none">
@@ -3397,26 +3800,13 @@ tbody tr:hover td{ background:var(--accent-soft); }
 <section class="cards" id="cards"></section>
 
 <section class="panel">
-  <h2>站点</h2>
-  <div class="row">
-    <label>站点名称 <input id="site-name" placeholder="relay-hub" style="min-width:200px"></label>
-    <button id="save-site">保存名称</button>
-  </div>
-  <p class="hint">显示在用户面板、落地页与管理面的标题上；留空恢复默认 relay-hub。</p>
-</section>
-
-<section class="panel">
-  <h2>调度与熔断</h2>
-  <div class="row">
-    <label>调度策略 <select id="strategy"></select></label>
-    <label>连续失败阈值 <input type="number" id="threshold" min="1" step="1" style="min-width:88px"></label>
-    <label>plan 冷却秒 <input type="number" id="tier-plan" min="1" step="1" style="min-width:76px"></label>
-    <label>soft 冷却秒 <input type="number" id="tier-soft" min="1" step="1" style="min-width:76px"></label>
-    <label>err 冷却秒 <input type="number" id="tier-err" min="1" step="1" style="min-width:76px"></label>
-    <button id="save-settings">保存</button>
-  </div>
-  <p class="hint">改动立刻写盘，网关会热加载——不用重启，也不会掐断正在处理的请求。
-  四档冷却里 disable 不在此列：它没有时长，是 401/403 触发的禁用，只能人工 enable 恢复。</p>
+  <h2>渠道</h2>
+  <div style="overflow-x:auto"><table>
+    <thead><tr><th>名称</th><th>协议</th><th>状态</th><th>模型</th><th>用量</th>
+    <th>Key</th><th>操作</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+  <p class="hint">探活会真的发一次上游请求（max_tokens=1），会消耗一点额度，所以只在你点的时候跑。</p>
 </section>
 
 <section class="panel">
@@ -3424,11 +3814,24 @@ tbody tr:hover td{ background:var(--accent-soft); }
   <div class="grid">
     <label>名称 <input id="f-label" placeholder="留空则自动生成"></label>
     <label>上游协议 <select id="f-protocol"></select></label>
+    <label>附加协议 <select id="f-protocols" multiple size="4"
+      title="按住 Ctrl 多选：上游除主协议外还能直接说的其他协议（聚合站常两种都收）"></select></label>
     <label class="wide">Base URL <input id="f-base-url" placeholder="http://127.0.0.1:8000"></label>
     <label class="wide">上游 Key <input id="f-api-key" type="password"
       placeholder="可留空（自建无鉴权）；编辑时留空表示不改动"></label>
-    <label class="wide">模型 <input id="f-models"
-      placeholder="glm-5.2:1000000, qwen3-32b　（留空 = 对全部模型开放）"></label>
+    <div class="wide field-inline">
+      <label>模型 <input id="f-models"
+        placeholder="glm-5.2:1000000, qwen3-32b　（留空 = 对全部模型开放）"></label>
+      <button class="ghost" id="f-fetch-models" type="button">拉取模型</button>
+    </div>
+    <div id="f-models-pick" style="display:none;margin-top:8px" class="panel">
+      <div class="row"><b id="f-models-count"></b>
+        <button class="ghost" id="f-models-all" type="button">全选</button>
+        <button class="ghost" id="f-models-none" type="button">全不选</button>
+        <button id="f-models-apply" type="button">应用选中</button>
+        <button class="ghost" id="f-models-close" type="button">收起</button></div>
+      <div id="f-models-list" style="max-height:220px;overflow:auto"></div>
+    </div>
     <label class="wide">模型映射 <input id="f-mapping"
       placeholder="对外名=上游名, 如 glm-5.2=[满血]GLM-5.2　（留空 = 不映射）"></label>
     <label>渠道组 <input id="f-group" placeholder="default（free/paid/stable…）"></label>
@@ -3446,29 +3849,41 @@ tbody tr:hover td{ background:var(--accent-soft); }
   优先级越大越优先（高优先级全灭才落到低优先级）；映射让客户端只用干净模型名。</p>
 </section>
 
-<section class="panel">
-  <h2>全站公告</h2>
-  <p class="hint">显示在用户面板顶部。置顶时用户无法关闭，且不受「到期时间」影响。</p>
-  <label>正文（留空即清除）</label>
-  <textarea id="ann-text" rows="3" style="width:100%"></textarea>
-  <label>级别</label>
-  <select id="ann-level"><option value="info">提示</option><option value="warning">警告</option><option value="critical">严重</option></select>
-  <label>到期时间（留空 = 长期有效）</label>
-  <input id="ann-until" type="datetime-local">
-  <label><input id="ann-pinned" type="checkbox"> 置顶（不可关闭）</label>
-  <div class="row"><button onclick="saveAnnouncement()">发布 / 更新</button>
-  <button class="ghost" onclick="document.getElementById('ann-text').value='';saveAnnouncement();">清除公告</button></div>
-</section>
+<details class="panel" id="pool-adv">
+  <summary>站点设置</summary>
+  <h3>站点</h3>
+  <div class="row">
+    <label>站点名称 <input id="site-name" placeholder="relay-hub" style="min-width:200px"></label>
+    <button id="save-site">保存名称</button>
+  </div>
+  <p class="hint">显示在用户面板、落地页与管理面的标题上；留空恢复默认 relay-hub。</p>
 
-<section class="panel">
-  <h2>渠道</h2>
-  <div style="overflow-x:auto"><table>
-    <thead><tr><th>名称</th><th>协议</th><th>状态</th><th>模型</th><th>用量</th>
-    <th>Key</th><th>操作</th></tr></thead>
-    <tbody id="rows"></tbody>
-  </table></div>
-  <p class="hint">探活会真的发一次上游请求（max_tokens=1），会消耗一点额度，所以只在你点的时候跑。</p>
-</section>
+  <h3>调度与熔断</h3>
+  <div class="row">
+    <label>调度策略 <select id="strategy"></select></label>
+    <label>连续失败阈值 <input type="number" id="threshold" min="1" step="1" style="min-width:88px"></label>
+    <label>plan 冷却秒 <input type="number" id="tier-plan" min="1" step="1" style="min-width:76px"></label>
+    <label>soft 冷却秒 <input type="number" id="tier-soft" min="1" step="1" style="min-width:76px"></label>
+    <label>err 冷却秒 <input type="number" id="tier-err" min="1" step="1" style="min-width:76px"></label>
+    <button id="save-settings">保存</button>
+  </div>
+  <p class="hint">改动立刻写盘，网关会热加载——不用重启，也不会掐断正在处理的请求。
+  四档冷却里 disable 不在此列：它没有时长，是 401/403 触发的禁用，只能人工 enable 恢复。</p>
+
+  <h3>全站公告</h3>
+  <p class="hint">显示在用户面板顶部。置顶时用户无法关闭，且不受「到期时间」影响。</p>
+  <div class="grid">
+    <label class="wide">正文（留空即清除）
+      <textarea id="ann-text" rows="3" style="width:100%"></textarea></label>
+    <label>级别
+      <select id="ann-level"><option value="info">提示</option><option value="warning">警告</option><option value="critical">严重</option></select></label>
+    <label>到期时间（留空 = 长期有效）
+      <input id="ann-until" type="datetime-local"></label>
+    <label class="check"><input id="ann-pinned" type="checkbox"> 置顶（不可关闭）</label>
+  </div>
+  <div class="row" style="margin-top:12px"><button onclick="saveAnnouncement()">发布 / 更新</button>
+  <button class="ghost" onclick="document.getElementById('ann-text').value='';saveAnnouncement();">清除公告</button></div>
+</details>
 
 </div>
 
@@ -3479,6 +3894,7 @@ tbody tr:hover td{ background:var(--accent-soft); }
     <label>设备名 <input id="t-name" placeholder="平板-01"></label>
     <label>分组 <input id="t-group" placeholder="default（如 class-2 / vip）"></label>
     <label>渠道组 <input id="t-channel-group" placeholder="留空 = 不限（free/paid/stable…）"></label>
+    <label>所属用户 <select id="t-user"><option value="">无主（设备令牌）</option></select></label>
     <label>模型限制 <input id="t-models" placeholder="逗号分隔；留空 = 不限制"></label>
     <label>作用域 <select id="t-scope">
       <option value="normal">normal（真实模型）</option>
@@ -3488,13 +3904,13 @@ tbody tr:hover td{ background:var(--accent-soft); }
     <label>日配额 <input id="t-daily" type="number" min="0" step="1" placeholder="0=不限"></label>
     <label>额度(tokens) <input id="t-quota" type="number" min="0" step="1" placeholder="0=不限"></label>
     <label>有效期(天) <input id="t-days" type="number" min="0" step="1" placeholder="0=永久"></label>
-    <label style="flex:0 0 auto"><input type="checkbox" id="t-selfquery" checked style="height:auto"> 允许自查用量</label>
-    <label style="flex:0 0 auto;color:#b45309"><input type="checkbox" id="t-passthrough" style="height:auto"> 允许直连（危险）</label>
+    <label class="check"><input type="checkbox" id="t-selfquery" checked style="height:auto"> 允许自查用量</label>
+    <label class="check warn-text"><input type="checkbox" id="t-passthrough" style="height:auto"> 允许直连（危险）</label>
     <label>备注 <input id="t-note"></label>
     <button id="t-add">发放</button>
     <button class="ghost" id="t-cancel" hidden>取消编辑</button>
   </div>
-  <div id="t-new" style="display:none" class="panel" style="margin-top:12px">
+  <div id="t-new" class="panel" style="display:none;margin-top:12px">
     <b>新令牌明文（只显示这一次）：</b>
     <div class="mono" id="t-new-token" style="margin-top:6px;word-break:break-all"></div>
   </div>
@@ -3504,33 +3920,34 @@ tbody tr:hover td{ background:var(--accent-soft); }
 </section>
 <section class="panel">
   <h2>下游令牌</h2>
+  <div class="row toolbar">
+      <label>分组 <select id="t-filter" style="min-width:110px"><option value="">全部分组</option></select></label>
+      <label>所属用户 <select id="t-filter-user" style="min-width:110px"><option value="">全部用户</option></select></label>
+      <label>渠道组 <select id="t-filter-cg" style="min-width:110px"><option value="">全部渠道组</option></select></label>
+      <label>作用域 <select id="t-filter-scope" style="min-width:100px"><option value="">全部作用域</option><option value="normal">normal</option><option value="test">test</option></select></label>
+      <label>状态 <select id="t-filter-state" style="min-width:100px"><option value="">全部状态</option><option value="on">启用</option><option value="off">禁用</option></select></label>
+      <label>搜索 <input id="t-filter-q" placeholder="搜名称/备注/IP提示" style="min-width:140px"></label>
+    </div>
   <div style="overflow-x:auto"><table>
-    <thead><tr><th>设备</th><th>分组</th><th>渠道组</th><th>状态</th><th>作用域</th><th>模型限制</th><th>限额</th><th>用量</th><th>最近来源（客户端身份）</th><th>令牌</th><th>操作</th></tr></thead>
+    <thead><tr><th>设备</th><th>所属用户</th><th>分组</th><th>渠道组</th><th>状态</th><th>作用域</th><th>模型限制</th><th>限额</th><th>用量</th><th>最近来源（客户端身份）</th><th>令牌</th><th>操作</th></tr></thead>
     <tbody id="t-rows"></tbody>
   </table></div>
-  <p class="hint">分组筛选：
-    <select id="t-filter" style="min-width:130px"><option value="">全部分组</option></select>
-    （发放时填了分组的令牌可按组筛选/汇总，适合按批次/分组管理）</p>
+  
+  <p class="hint">发放时填了分组的令牌可按组筛选/汇总，适合按批次/分组管理。</p>
 </section>
 </div>
 
 
 <div class="pane" id="pane-users" style="display:none">
+
 <section class="panel">
-  <h2>计费规则</h2>
-  <div class="row">
-    <label>开放注册 <select id="u-register"><option value="0">关闭</option><option value="1">开放</option></select></label>
-    <label>注册送额度 <input id="u-default" type="number" min="0" step="1" style="min-width:90px"></label>
-    <label>输入 价/1k tokens <input id="u-price-in" type="number" min="0" step="0.1" style="min-width:100px"></label>
-    <label>输出 价/1k tokens <input id="u-price-out" type="number" min="0" step="0.1" style="min-width:100px"></label>
-    <label>分组倍率 <input id="u-groups" placeholder='default=1, vip=0.5'></label>
-    <label>峰时小时 <input id="u-peak-hours" placeholder="9,10,..,21（空 = 不启用分时）"></label>
-    <label>峰时倍率 <input id="u-peak-mult" type="number" min="1" step="0.1" style="min-width:90px"></label>
-    <button id="u-save-settings">保存规则</button>
-  </div>
-  <p class="hint">成本 = (输入/1k×输入价 + 输出/1k×输出价) × 分组倍率，向上取整，成功才扣。
-  额度单位是「点」。关闭注册后 /panel 的注册入口消失，仍可在此手工建号。</p>
+  <h2>用户</h2>
+  <div style="overflow-x:auto"><table>
+    <thead><tr><th>用户名</th><th>状态</th><th>分组</th><th>额度/已用</th><th>操作</th></tr></thead>
+    <tbody id="u-rows"></tbody>
+  </table></div>
 </section>
+
 <section class="panel">
   <h2>添加用户</h2>
   <div class="row">
@@ -3541,6 +3958,7 @@ tbody tr:hover td{ background:var(--accent-soft); }
     <button id="u-add">创建</button>
   </div>
 </section>
+
 <section class="panel">
   <h2>兑换码</h2>
   <div class="row">
@@ -3554,12 +3972,93 @@ tbody tr:hover td{ background:var(--accent-soft); }
     <tbody id="c-rows"></tbody>
   </table></div>
 </section>
+
+<details class="panel" id="u-billing">
+  <summary>计费规则</summary>
+  <h3>计费规则</h3>
+  <div class="row">
+    <label>开放注册 <select id="u-register"><option value="0">关闭</option><option value="1">开放</option></select></label>
+    <label>注册送额度 <input id="u-default" type="number" min="0" step="1" style="min-width:90px"></label>
+    <label>输入 价/1k tokens <input id="u-price-in" type="number" min="0" step="0.1" style="min-width:100px"></label>
+    <label>输出 价/1k tokens <input id="u-price-out" type="number" min="0" step="0.1" style="min-width:100px"></label>
+    <label>分组倍率 <input id="u-groups" placeholder='default=1, vip=0.5'></label>
+    <label>峰时小时 <input id="u-peak-hours" placeholder="9,10,..,21（空 = 不启用分时）"></label>
+    <label>峰时倍率 <input id="u-peak-mult" type="number" min="1" step="0.1" style="min-width:90px"></label>
+    <button id="u-save-settings">保存规则</button>
+  </div>
+  <p class="hint">成本 = (输入/1k×输入价 + 输出/1k×输出价) × 分组倍率，向上取整，成功才扣。
+  额度单位是「点」。关闭注册后 /panel 的注册入口消失，仍可在此手工建号。</p>
+</details>
+
+</div>
+
+
+<div class="pane" id="pane-extern" style="display:none">
 <section class="panel">
-  <h2>用户</h2>
+  <h2>外部用户库（只出站请求，不直连数据库）</h2>
+  <p class="hint">对方把自家账号系统包一层 HTTP API（JSON），本站按下面的字段映射去问它。
+  <b>不做 SQL / 文件直连</b>：要接数据库请对方自己包一层 API 再给我们。
+  密码只往外发、<b>不落盘、不进日志</b>；源超时或报错一律拒绝登录（fail-closed），
+  对外统一回「用户名或密码错误」，源的健康状况只在这个面板里看。
+  端点尽量用 <b>https</b>：`http` 只建议内网自用（密码是明文发出去的）。</p>
   <div style="overflow-x:auto"><table>
-    <thead><tr><th>用户名</th><th>状态</th><th>分组</th><th>额度/已用</th><th>操作</th></tr></thead>
-    <tbody id="u-rows"></tbody>
+    <thead><tr><th>名称</th><th>模式</th><th>端点</th><th>缓存</th><th>状态</th><th>操作</th></tr></thead>
+    <tbody id="x-rows"></tbody>
   </table></div>
+  <p class="hint">影子账号：<b id="x-shadow">0</b> 个。外部用户首次登录（validate）或点「同步」（sync）
+  之后会出现在「用户」页，并标注来源；它们的本地密码永远是空的（改密码请到原系统）。</p>
+</section>
+
+<section class="panel">
+  <h2>新建 / 编辑源</h2>
+  <div class="row">
+    <label>名称 <input id="x-label" placeholder="公司统一账号"></label>
+    <label>模式 <select id="x-mode"></select></label>
+    <label>方法 <select id="x-method"></select></label>
+    <label>缓存秒 <input id="x-ttl" type="number" min="0" max="3600" value="60" style="min-width:80px"></label>
+    <label>超时秒 <input id="x-timeout" type="number" min="1" max="30" value="6" style="min-width:80px"></label>
+    <label>权威源 <select id="x-authz">
+      <option value="0">否（本站仍可注册）</option>
+      <option value="1">是（关闭本站注册）</option></select></label>
+  </div>
+  <label class="wide">端点 <input id="x-endpoint"
+    placeholder="https://sso.example.com/api/relayhub/validate"></label>
+  <div class="row">
+    <label>出站头名 <input id="x-auth-header" placeholder="Authorization（留空 = 不带）"></label>
+    <label>出站头值 <input id="x-auth-value" type="password" placeholder="留空 = 不改（已存的不会被覆盖）"></label>
+  </div>
+  <div class="row">
+    <label>请求用户名字段 <input id="x-uf" placeholder="username"></label>
+    <label>请求密码字段 <input id="x-pf" placeholder="password"></label>
+  </div>
+  <div class="row">
+    <label>通过字段 <input id="x-ok" placeholder="ok（留空 = 2xx 即通过）"></label>
+    <label>通过值 <input id="x-okv" placeholder="true（留空 = 按真值判断）"></label>
+    <label>ID 字段 <input id="x-id" placeholder="user.id"></label>
+    <label>昵称字段 <input id="x-name" placeholder="user.name"></label>
+  </div>
+  <div class="row">
+    <label>分组字段 <input id="x-group" placeholder="user.group"></label>
+    <label>额度字段 <input id="x-quota" placeholder="user.quota（= 剩余额度）"></label>
+    <label>启用字段 <input id="x-enabled" placeholder="user.enabled"></label>
+    <label>列表路径 <input id="x-list" placeholder="users（sync 模式用）"></label>
+  </div>
+  <div class="row" style="margin-top:12px">
+    <button id="x-save">保存源</button>
+    <button class="ghost" id="x-cancel">清空表单</button>
+    <span class="muted" id="x-msg"></span>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>连通性测试</h2>
+  <div class="row">
+    <label>源 <select id="x-test-src"></select></label>
+    <label>用户名 <input id="x-test-user" placeholder="zhang@corp.com"></label>
+    <label>密码 <input id="x-test-pass" type="password"></label>
+    <button id="x-test">测试</button>
+  </div>
+  <div class="mono" id="x-test-out" style="margin-top:8px;white-space:pre-wrap"></div>
 </section>
 </div>
 
@@ -3595,6 +4094,7 @@ tbody tr:hover td{ background:var(--accent-soft); }
     <label>令牌 <input id="r-token" placeholder="按设备过滤"></label>
     <label>客户端用户 <input id="r-user" placeholder="按客户端身份过滤"></label>
     <label>模型 <input id="r-model" placeholder="按模型过滤"></label>
+    <label>请求 ID <input id="r-rid" placeholder="按 request_id 精确匹配"></label>
     <label>条数 <select id="r-limit"><option>50</option><option selected>200</option><option>500</option></select></label>
     <button id="r-load">查询</button>
   </div>
@@ -3666,7 +4166,7 @@ tbody tr:hover td{ background:var(--accent-soft); }
   <p class="hint">开启后，下游用自己的令牌即可访问 <code>/v1/dashboard/billing/subscription</code> 与
   <code>/v1/dashboard/billing/usage</code>（对标 new-api）。默认关闭，改完即时生效、无需重启。</p>
   <div class="row">
-    <label style="flex-direction:row;align-items:center;gap:6px">
+    <label class="check">
       <input type="checkbox" id="feat-billing" style="min-width:auto"> 开放 billing 接口
     </label>
     <button id="feat-save">保存</button>
@@ -3750,7 +4250,7 @@ tbody tr:hover td{ background:var(--accent-soft); }
   </div>
   <div class="row" id="th-api-box" style="display:none">
     <input id="th-api" placeholder="壁纸接口 https 地址（返回图片 URL 或 JSON）" style="flex:1">
-    <label style="flex:0 0 auto"><input type="checkbox" id="th-api-http" style="height:auto"> 允许 http</label>
+    <label class="check"><input type="checkbox" id="th-api-http" style="height:auto"> 允许 http</label>
   </div>
   <div class="row">
     <label style="flex:0 0 260px">背景透明度 <input id="th-opacity" type="range" min="0.05" max="1" step="0.05" value="1" style="height:auto"></label>
@@ -3767,6 +4267,7 @@ tbody tr:hover td{ background:var(--accent-soft); }
   <div class="row">
     <label>条数 <select id="al-limit"><option>100</option><option>300</option></select></label>
     <button id="al-load">刷新</button>
+    <button id="al-export">导出 JSONL</button>
   </div>
   <div style="overflow-x:auto;margin-top:10px"><table>
     <thead><tr><th>时间</th><th>事件</th><th>详情</th></tr></thead>
@@ -3782,10 +4283,14 @@ tbody tr:hover td{ background:var(--accent-soft); }
 var state=null,editing=null,toastTimer=null;
 var NL=String.fromCharCode(10);
 var token=new URLSearchParams(location.search).get('token')||'';
+var sid='';
+try{sid=localStorage.getItem('rh_sid')||'';}catch(e){}
+function setSid(v){try{if(v){localStorage.setItem('rh_sid',v);sid=v;}else{localStorage.removeItem('rh_sid');sid='';}}catch(e){}}
 
 function api(method,path,body){
   var opt={method:method,headers:{}};
   if(token){opt.headers['X-Admin-Token']=token;}
+  else if(sid){opt.headers['X-Admin-Session']=sid;}
   if(body!==undefined){opt.headers['Content-Type']='application/json';
     opt.body=JSON.stringify(body);}
   return fetch(path,opt).then(function(r){
@@ -3876,6 +4381,7 @@ function render(){
     return '<tr><td><b>'+esc(k.label)+'</b>'+(k.note?'<div class="err">'+esc(k.note)+'</div>':'')+'</td>'+
       '<td class="mono">'+esc(k.protocol)+'</td>'+
       '<td>'+statusTag(k)+
+      (k.protocols&&k.protocols.length?'<div><span class="tag">附加 '+esc(k.protocols.join(', '))+'</span></div>':'')+
       (k.priority?'<div><span class="tag t-off">优先级 '+k.priority+'</span></div>':'')+
       (k.group&&k.group!=='default'?'<div><span class="tag">组 '+esc(k.group)+'</span></div>':'')+
       (k.model_mapping&&Object.keys(k.model_mapping).length?'<div><span class="tag t-off">映射×'+Object.keys(k.model_mapping).length+'</span></div>':'')+
@@ -3911,7 +4417,9 @@ function load(){
         document.getElementById('strategy').appendChild(o);});
       s.protocols.forEach(function(v){
         var o=document.createElement('option');o.value=v;o.textContent=v;
-        document.getElementById('f-protocol').appendChild(o);});
+        document.getElementById('f-protocol').appendChild(o);
+        var o2=document.createElement('option');o2.value=v;o2.textContent=v;
+        document.getElementById('f-protocols').appendChild(o2);});
     }
     render();
   }).catch(function(e){toast('加载失败：'+e.message,false);});
@@ -3921,6 +4429,8 @@ function formBody(){
   return {
     label:document.getElementById('f-label').value.trim(),
     protocol:document.getElementById('f-protocol').value,
+    protocols:[].slice.call(document.getElementById('f-protocols').selectedOptions)
+      .map(function(o){return o.value;}),
     base_url:document.getElementById('f-base-url').value.trim(),
     api_key:document.getElementById('f-api-key').value,
     models_text:document.getElementById('f-models').value,
@@ -3937,8 +4447,42 @@ function formBody(){
 function clearForm(){
   ['f-label','f-base-url','f-api-key','f-models','f-mapping','f-group','f-cmul','f-pin','f-pout','f-priority','f-note'].forEach(function(id){
     document.getElementById(id).value='';});
+  document.getElementById('f-models-pick').style.display='none';
   editing=null;render();
 }
+
+// ---- 从上游拉模型清单（POST /api/keys/<id>/models，只读不写） ----
+document.getElementById('f-fetch-models').onclick=function(){
+  if(!editing){toast('先保存渠道，再拉取模型清单',false);return;}
+  var btn=this;btn.disabled=true;btn.textContent='拉取中…';
+  api('POST','/api/keys/'+encodeURIComponent(editing.key_id)+'/models',{}).then(function(s){
+    document.getElementById('f-models-count').textContent='渠道 '+s.label+'：'+(s.models||[]).length+' 个模型（勾选后点「应用选中」）';
+    var inuse={};(s.in_use||[]).forEach(function(m){inuse[m]=1;});
+    document.getElementById('f-models-list').innerHTML=(s.models||[]).map(function(m){
+      return '<label style="display:block"><input type="checkbox" class="f-md-chk" value="'+esc(m)+'"'+(inuse[m]?' checked':'')+'> '+esc(m)+'</label>';
+    }).join('');
+    document.getElementById('f-models-pick').style.display='';
+  }).catch(function(e){toast('拉取失败：'+e.message,false);})
+  .then(function(){btn.disabled=false;btn.textContent='拉取模型';});
+};
+document.getElementById('f-models-all').onclick=function(){
+  document.querySelectorAll('.f-md-chk').forEach(function(c){c.checked=true;});};
+document.getElementById('f-models-none').onclick=function(){
+  document.querySelectorAll('.f-md-chk').forEach(function(c){c.checked=false;});};
+document.getElementById('f-models-close').onclick=function(){
+  document.getElementById('f-models-pick').style.display='none';};
+document.getElementById('f-models-apply').onclick=function(){
+  var picked=[].slice.call(document.querySelectorAll('.f-md-chk:checked')).map(function(c){return c.value;});
+  if(!picked.length){toast('没勾任何模型',false);return;}
+  // 保留旧文本里带上下文窗口后缀的条目（m:1000000 这种），普通名直接平铺
+  var old={};
+  document.getElementById('f-models').value.split(',').forEach(function(seg){
+    seg=seg.trim();if(!seg){return;}
+    var m=seg.split(':')[0].trim();if(m){old[m]=seg;}
+  });
+  document.getElementById('f-models').value=picked.map(function(m){return old[m]||m;}).join(', ');
+  toast('已写入模型栏（还未保存，点「保存」才生效）',true);
+};
 
 function startEdit(k){
   editing=k;
@@ -3946,6 +4490,8 @@ function startEdit(k){
   document.getElementById('f-protocol').value=k.protocol;
   document.getElementById('f-base-url').value=k.base_url;
   document.getElementById('f-api-key').value='';
+  var selP=document.getElementById('f-protocols');
+  [].slice.call(selP.options).forEach(function(o){o.selected=(k.protocols||[]).indexOf(o.value)>=0;});
   document.getElementById('f-models').value=k.models.map(function(m){
     var w=k.model_windows[m];return w?(m+':'+w):m;}).join(', ');
   document.getElementById('f-mapping').value=Object.keys(k.model_mapping||{}).map(function(p){
@@ -4042,6 +4588,7 @@ function loadPane(name){
   if(name==='tokens'){loadTokens();return;}
   if(name==='policy'){loadPolicy();return;}
   if(name==='users'){loadUsers();return;}
+  if(name==='extern'){loadExtern();return;}
   if(name==='requests'){loadRequests();return;}
   if(name==='usage'){loadUsage();return;}
   if(name==='newapi'){naInit();return;}
@@ -4267,14 +4814,16 @@ function loadUsers(){
     var rows=s.users.map(function(u){
       var st=u.enabled?'<span class="tag t-ok">启用</span>':'<span class="tag t-off">禁用</span>';
       var quota=u.quota<0?'<span class="tag t-ok">不限</span>':(u.quota+' / '+u.used+' 点');
+      var ops='<button data-ua="'+esc(u.user_id)+'" data-cur="'+(u.quota<0?-1:u.quota)+'">发额度</button>'+
+          '<button data-ut="'+esc(u.user_id)+'">'+(u.enabled?'禁用':'启用')+'</button>'+
+          '<button data-up="'+esc(u.user_id)+'">改密</button>';
+      ops+='<button data-usc="'+esc(u.user_id)+'">设置权限</button>';
+      ops+='<button class="danger" data-ud="'+esc(u.user_id)+'">删除</button>';
       return '<tr><td><b>'+esc(u.username)+'</b>'+(u.role==='admin'?' <span class="tag t-warn">管理员</span>':'')+
+        (u.extern_source?' <span class="tag t-off">外部库 '+esc(u.extern_source)+'</span>':'')+
         (u.note?'<div class="err">'+esc(u.note)+'</div>':'')+'</td>'+
         '<td>'+st+'</td><td>'+esc(u.group)+'</td><td class="mono">'+quota+'</td>'+
-        '<td><div class="ops">'+
-          '<button data-ua="'+esc(u.user_id)+'" data-cur="'+(u.quota<0?-1:u.quota)+'">发额度</button>'+
-          '<button data-ut="'+esc(u.user_id)+'">'+(u.enabled?'禁用':'启用')+'</button>'+
-          '<button class="danger" data-ud="'+esc(u.user_id)+'">删除</button>'+
-        '</div></td></tr>';
+        '<td><div class="ops">'+ops+'</div></td></tr>';
     }).join('');
     document.getElementById('u-rows').innerHTML=rows||
       '<tr><td colspan="5" style="color:var(--muted)">还没有用户。</td></tr>';
@@ -4313,6 +4862,180 @@ document.getElementById('u-add').onclick=function(){
     .catch(function(e){toast('创建失败：'+e.message,false);});
 };
 
+// ---- 外部用户库 ----
+var X_EDIT=null;
+function xGet(id){return document.getElementById(id);}
+function xVal(id){return xGet(id).value.trim();}
+function xStatusTag(srcId,st){
+  var s=st[srcId]||{};
+  if(!s.last_at){return '<span class="tag t-off">未使用</span>';}
+  if(s.last_ok){return '<span class="tag t-ok">正常 '+(s.last_ms?s.last_ms+'ms':'')+'</span>';}
+  return '<span class="tag t-err">失败×'+(s.fails||1)+'</span><div class="err">'+esc(s.last_reason||'')+'</div>';
+}
+function loadExtern(){
+  api('GET','/api/extern').then(function(s){
+    window.__extern=s;
+    xGet('x-shadow').textContent=s.shadow_users||0;
+    var modes=s.modes||['validate','sync'];
+    var methods=s.methods||['POST','GET'];
+    var srcs=s.sources||[];
+    if(!xGet('x-mode').options.length){
+      xGet('x-mode').innerHTML=modes.map(function(m){
+        return '<option value="'+esc(m)+'">'+(m==='sync'?'sync（拉全量）':'validate（登录校验）')+'</option>';
+      }).join('');
+      xGet('x-method').innerHTML=methods.map(function(m){
+        return '<option value="'+esc(m)+'">'+esc(m)+'</option>';
+      }).join('');
+    }
+    xGet('x-rows').innerHTML=srcs.map(function(src){
+      var ops='<button data-xe="'+esc(src.source_id)+'">编辑</button>'+
+        '<button data-xt="'+esc(src.source_id)+'">测试</button>';
+      if(src.mode==='sync'){ops+='<button data-xs="'+esc(src.source_id)+'">同步</button>';}
+      ops+='<button class="danger" data-xd="'+esc(src.source_id)+'">删除</button>';
+      return '<tr><td><b>'+esc(src.label||src.source_id)+'</b>'+
+        (src.authoritative?' <span class="tag t-warn">权威</span>':'')+
+        '<div class="mono" style="color:var(--muted)">'+esc(src.source_id)+'</div></td>'+
+        '<td>'+esc(src.mode)+'</td><td class="mono" style="word-break:break-all">'+esc(src.endpoint)+'</td>'+
+        '<td>'+src.cache_ttl+'s</td><td>'+xStatusTag(src.source_id,s.status||{})+'</td>'+
+        '<td><div class="ops">'+ops+'</div></td></tr>';
+    }).join('')||'<tr><td colspan="6" style="color:var(--muted)">还没有外部源。</td></tr>';
+    var cur=xGet('x-test-src').value;
+    xGet('x-test-src').innerHTML=srcs.map(function(src){
+      return '<option value="'+esc(src.source_id)+'"'+(src.source_id===cur?' selected':'')+'>'+
+        esc(src.label||src.source_id)+'</option>';
+    }).join('')||'<option value="">（先建一个源）</option>';
+  }).catch(function(e){toast('加载失败：'+e.message,false);});
+}
+function clearExternForm(){
+  X_EDIT=null;
+  ['x-label','x-endpoint','x-auth-header','x-auth-value','x-uf','x-pf','x-ok','x-okv',
+   'x-id','x-name','x-group','x-quota','x-enabled','x-list'].forEach(function(id){xGet(id).value='';});
+  xGet('x-ttl').value=60;xGet('x-timeout').value=6;xGet('x-authz').value='0';
+  xGet('x-mode').value='validate';xGet('x-method').value='POST';
+  xGet('x-msg').textContent='';
+}
+xGet('x-save').onclick=function(){
+  var body={
+    mode:xVal('x-mode'),method:xVal('x-method'),
+    label:xVal('x-label'),endpoint:xVal('x-endpoint'),
+    timeout:parseFloat(xVal('x-timeout'))||6,
+    cache_ttl:parseInt(xVal('x-ttl'),10)||0,
+    authoritative:xVal('x-authz')==='1',
+    auth_header:xVal('x-auth-header'),auth_value:xVal('x-auth-value'),
+    username_field:xVal('x-uf')||'username',password_field:xVal('x-pf')||'password',
+    ok_field:xVal('x-ok'),ok_value:xVal('x-okv'),
+    id_field:xVal('x-id'),name_field:xVal('x-name'),
+    group_field:xVal('x-group'),quota_field:xVal('x-quota'),
+    enabled_field:xVal('x-enabled'),list_path:xVal('x-list')
+  };
+  if(X_EDIT){body.source_id=X_EDIT;}
+  api('POST','/api/extern',body).then(function(s){
+    toast('已保存（网关下个请求即热加载）',true);
+    window.__extern=s;
+    var keep=X_EDIT;loadExtern();
+    if(!keep){clearExternForm();}
+  }).catch(function(e){xGet('x-msg').textContent=e.message;toast('保存失败：'+e.message,false);});
+};
+xGet('x-cancel').onclick=clearExternForm;
+xGet('x-rows').onclick=function(ev){
+  var b=ev.target.closest('button');if(!b){return;}
+  if(b.dataset.xe){
+    var s=(window.__extern||{}).sources||[];
+    var src=s.filter(function(x){return x.source_id===b.dataset.xe;})[0];if(!src){return;}
+    X_EDIT=src.source_id;
+    xGet('x-label').value=src.label||'';
+    xGet('x-endpoint').value=src.endpoint||'';
+    xGet('x-mode').value=src.mode||'validate';
+    xGet('x-method').value=src.method||'POST';
+    xGet('x-ttl').value=src.cache_ttl;
+    xGet('x-timeout').value=src.timeout;
+    xGet('x-authz').value=src.authoritative?'1':'0';
+    xGet('x-auth-header').value=src.auth_header||'';
+    xGet('x-auth-value').value='';  // 永不回显
+    xGet('x-uf').value=src.username_field||'';
+    xGet('x-pf').value=src.password_field||'';
+    xGet('x-ok').value=src.ok_field||'';
+    xGet('x-okv').value=src.ok_value||'';
+    xGet('x-id').value=src.id_field||'';
+    xGet('x-name').value=src.name_field||'';
+    xGet('x-group').value=src.group_field||'';
+    xGet('x-quota').value=src.quota_field||'';
+    xGet('x-enabled').value=src.enabled_field||'';
+    xGet('x-list').value=src.list_path||'';
+    xGet('x-msg').textContent='编辑中：'+src.source_id+'（出站头值留空 = 不改）';
+    return;
+  }
+  if(b.dataset.xd){
+    if(!confirm('删除外部源「'+b.dataset.xd+'」？影子账号会保留（只是不再走它登录）')){return;}
+    api('DELETE','/api/extern/'+encodeURIComponent(b.dataset.xd))
+      .then(function(){toast('已删除',true);clearExternForm();loadExtern();})
+      .catch(function(e){toast(e.message,false);});
+    return;
+  }
+  if(b.dataset.xt){
+    xGet('x-test-src').value=b.dataset.xt;
+    xGet('x-test-user').focus();
+    return;
+  }
+  if(b.dataset.xs){
+    api('POST','/api/extern/sync',{source_id:b.dataset.xs}).then(function(s){
+      var t=s.stats||{};
+      toast('同步完成：新增 '+(t.created||0)+'，更新 '+(t.updated||0)+'，停用 '+(t.disabled||0),true);
+      loadExtern();
+    }).catch(function(e){toast('同步失败：'+e.message,false);});
+    return;
+  }
+};
+xGet('x-test').onclick=function(){
+  var sid=xGet('x-test-src').value;
+  if(!sid){toast('先建一个源',false);return;}
+  var out=xGet('x-test-out');
+  out.textContent='测试中…';
+  api('POST','/api/extern/test',{source_id:sid,
+    username:xVal('x-test-user'),password:xGet('x-test-pass').value})
+    .then(function(s){
+      if(!s.ok||s.passed===false){
+        out.textContent='未通过：'+(s.reason||'未知原因');
+        return;
+      }
+      out.textContent='通过　用户ID='+(s.user_id||'（空！字段映射可能不对）')+
+        '　昵称='+(s.name||'-')+'　分组='+(s.group||'-')+
+        '　额度='+(s.quota===null||s.quota===undefined?'-':s.quota)+
+        '　启用='+(s.enabled===false?'否':'是');
+    })
+    .catch(function(e){out.textContent='失败：'+e.message;});
+};
+clearExternForm();
+
+// ---- 权限设置弹层（仅管理员账号）----
+var USC_LABELS={};
+(function(){
+  var box=document.createElement('div');
+  box.id='usc-mask';
+  box.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;align-items:center;justify-content:center;z-index:99';
+  box.innerHTML='<div style="background:var(--bg,#fff);color:var(--fg,#111);padding:16px;border-radius:8px;min-width:320px;max-height:80vh;overflow:auto">'+
+    '<h3 style="margin:0 0 8px">权限设置</h3><div id="usc-list"></div>'+
+    '<div style="margin-top:12px;text-align:right"><button id="usc-cancel">取消</button> <button id="usc-save" class="primary">保存</button></div></div>';
+  document.body.appendChild(box);
+  var target='';
+  window.openScopes=function(userId,cur){
+    target=userId;
+    var roles=[['user','普通用户'],['vip','VIP（队列优待）'],['admin','管理员']];
+    document.getElementById('usc-list').innerHTML=roles.map(function(pair){
+      return '<label style="display:block;margin:4px 0"><input type="radio" name="usc-role" value="'+pair[0]+'"'+
+        (cur===pair[0]?' checked':'')+'/> '+pair[1]+'（'+pair[0]+'）</label>';
+    }).join('');
+    box.style.display='flex';
+  };
+  document.getElementById('usc-cancel').onclick=function(){box.style.display='none';};
+  document.getElementById('usc-save').onclick=function(){
+    var picked=(document.querySelector('#usc-list input:checked')||{}).value||'';
+    api('PUT','/api/users/'+encodeURIComponent(target),{role:picked})
+      .then(function(){box.style.display='none';toast('角色已更新（该账号需重新登录生效）',true);loadUsers();})
+      .catch(function(e){toast(e.message,false);});
+  };
+})();
+
 document.getElementById('u-rows').onclick=function(ev){
   var b=ev.target.closest('button');if(!b){return;}
   if(b.dataset.ua){
@@ -4327,6 +5050,22 @@ document.getElementById('u-rows').onclick=function(ev){
     api('GET','/api/users').then(function(s){
       var u=s.users.filter(function(x){return x.user_id===b.dataset.ut;})[0];
       api('PUT','/api/users/'+encodeURIComponent(b.dataset.ut),{enabled:!(u&&u.enabled)}).then(loadUsers);
+    });
+    return;
+  }
+  if(b.dataset.up){
+    var np=prompt('为该用户设置新密码（至少 8 位）：');
+    if(np===null){return;}
+    if(np.length<8){toast('密码至少 8 位',false);return;}
+    api('PUT','/api/users/'+encodeURIComponent(b.dataset.up),{password:np})
+      .then(function(){toast('密码已重置',true);loadUsers();})
+      .catch(function(e){toast(e.message,false);});
+    return;
+  }
+  if(b.dataset.usc){
+    api('GET','/api/users').then(function(s){
+      var u=s.users.filter(function(x){return x.user_id===b.dataset.usc;})[0];
+      window.openScopes(b.dataset.usc,u.role||'user');
     });
     return;
   }
@@ -4350,18 +5089,53 @@ document.getElementById('c-gen').onclick=function(){
 // ---- 令牌 ----
 
 function loadTokens(){
-  api('GET','/api/tokens').then(function(s){
+  // 用户列表与令牌并行取：所属用户下拉 / 筛选都要用 user_id → 用户名 映射。
+  Promise.all([
+    api('GET','/api/tokens'),
+    api('GET','/api/users').catch(function(){return {users:[]};})
+  ]).then(function(rs){
+    var s=rs[0], users=rs[1].users||[];
     window.__tokens=s.tokens;
-    var groups={};
-    s.tokens.forEach(function(t){groups[t.group||'default']=1;});
-    var sel=document.getElementById('t-filter');
-    var cur=sel.value;
-    sel.innerHTML='<option value="">全部分组</option>'+
-      Object.keys(groups).sort().map(function(g){
-        return '<option'+(g===cur?' selected':'')+'>'+esc(g)+'</option>';}).join('');
-    var wanted=sel.value;
-    var rows=s.tokens.filter(function(t){return !wanted||(t.group||'default')===wanted;})
-      .map(function(t){
+    window.__users={};
+    users.forEach(function(u){window.__users[u.user_id]=u.username||u.user_id;});
+    function fillSel(id, keys, blank, pick){
+      var el=document.getElementById(id); var cur=el.value;
+      el.innerHTML='<option value="">'+blank+'</option>'+
+        keys.sort().map(function(k){
+          return '<option'+(k===cur?' selected':'')+'>'+esc(pick?pick(k):k)+'</option>';}).join('');
+      return el.value;
+    }
+    var groups={}; var cgs={};
+    s.tokens.forEach(function(t){
+      groups[t.group||'default']=1;
+      if(t.channel_group){cgs[t.channel_group]=1;}
+    });
+    var userKeys=users.map(function(u){return u.user_id;});
+    var wantedG=fillSel('t-filter',Object.keys(groups),'全部分组');
+    var wantedU=fillSel('t-filter-user',userKeys,'全部用户',function(k){return window.__users[k]||k;});
+    var wantedC=fillSel('t-filter-cg',Object.keys(cgs),'全部渠道组');
+    var wantedS=document.getElementById('t-filter-scope').value;
+    var wantedSt=document.getElementById('t-filter-state').value;
+    var q=document.getElementById('t-filter-q').value.trim().toLowerCase();
+    // 所属用户下拉只与编辑表单相关：保持当前选中（无主为默认）
+    var tuser=document.getElementById('t-user'); var curU=tuser.value;
+    tuser.innerHTML='<option value="">无主（设备令牌）</option>'+
+      users.map(function(u){
+        return '<option value="'+esc(u.user_id)+'"'+(u.user_id===curU?' selected':'')+'>'
+          +esc(u.username||u.user_id)+'</option>';}).join('');
+    var rows=s.tokens.filter(function(t){
+      if(wantedG&&(t.group||'default')!==wantedG){return false;}
+      if(wantedU&&(t.user_id||'')!==wantedU){return false;}
+      if(wantedC&&(t.channel_group||'')!==wantedC){return false;}
+      if(wantedS&&t.scope!==wantedS){return false;}
+      if(wantedSt==='on'&&!t.enabled){return false;}
+      if(wantedSt==='off'&&t.enabled){return false;}
+      if(q){
+        var hay=[t.name,t.note,t.token_hint,(window.__users[t.user_id]||'')].join(' ').toLowerCase();
+        if(hay.indexOf(q)<0){return false;}
+      }
+      return true;
+    }).map(function(t){
       var state=t.enabled?'<span class="tag t-ok">启用</span>':'<span class="tag t-off">已禁用</span>';
       var usage=t.usage;
       var scopeTag=t.scope==='test'
@@ -4383,7 +5157,11 @@ function loadTokens(){
       if(usage.last_device_id){seen.push('<span class="mono">'+esc(usage.last_device_id)+'</span>');}
       if(usage.last_ip){seen.push('<span class="mono">'+esc(usage.last_ip)+'</span>');}
       var seenText=seen.length?seen.join('<br>'):'<span style="color:var(--muted)">无客户端身份</span>';
+      var userCell=window.__users[t.user_id]
+        ?'<span class="tag t-ok">'+esc(window.__users[t.user_id])+'</span>'
+        :'<span style="color:var(--muted)">无主</span>';
       return '<tr><td><b>'+esc(t.name)+'</b>'+(t.note?'<div class="err">'+esc(t.note)+'</div>':'')+'</td>'+
+        '<td>'+userCell+'</td>'+
         '<td>'+groupTag+'</td>'+
         '<td>'+channelTag+'</td>'+
         '<td>'+state+'</td>'+
@@ -4400,9 +5178,15 @@ function loadTokens(){
         '</div></td></tr>';
     }).join('');
     document.getElementById('t-rows').innerHTML=rows||
-      '<tr><td colspan="11" style="color:var(--muted)">还没有令牌，用上面的表单发放。</td></tr>';
+      '<tr><td colspan="12" style="color:var(--muted)">没有匹配的令牌（调整筛选，或用上面的表单发放）。</td></tr>';
   }).catch(function(e){toast('加载失败：'+e.message,false);});
 }
+
+// 筛选控件一变就重拉列表（列表接口很轻，且下拉选项构建会保留当前选中值）
+['t-filter','t-filter-user','t-filter-cg','t-filter-scope','t-filter-state'].forEach(function(id){
+  document.getElementById(id).addEventListener('change',loadTokens);
+});
+document.getElementById('t-filter-q').addEventListener('input',loadTokens);
 
 document.getElementById('t-add').onclick=function(){
   var name=document.getElementById('t-name').value.trim();
@@ -4410,6 +5194,7 @@ document.getElementById('t-add').onclick=function(){
   var payload={
     group:document.getElementById('t-group').value.trim(),
     channel_group:document.getElementById('t-channel-group').value.trim(),
+    user_id:document.getElementById('t-user').value,
     models_text:document.getElementById('t-models').value,
     scope:document.getElementById('t-scope').value,
     rpm:parseInt(document.getElementById('t-rpm').value,10)||0,
@@ -4451,6 +5236,7 @@ document.getElementById('t-rows').onclick=function(ev){
     document.getElementById('t-name').disabled=true;
     document.getElementById('t-group').value=rec.group||'default';
     document.getElementById('t-channel-group').value=rec.channel_group||'';
+    document.getElementById('t-user').value=rec.user_id||'';
     document.getElementById('t-models').value=(rec.models||[]).join(',');
     document.getElementById('t-scope').value=rec.scope||'normal';
     document.getElementById('t-rpm').value=rec.rpm||0;
@@ -4482,6 +5268,7 @@ function resetTokenForm(){
   window.__editing=null;
   ['t-name','t-group','t-channel-group','t-models','t-note'].forEach(function(id){
     var el=document.getElementById(id);el.value='';el.disabled=false;});
+  document.getElementById('t-user').value='';
   document.getElementById('t-scope').value='normal';
   ['t-rpm','t-daily','t-days'].forEach(function(id){document.getElementById(id).value='';});
   document.getElementById('t-add').textContent='发放';
@@ -4563,6 +5350,8 @@ function loadRequests(){
   if(t){q.set('token',t);}
   if(u){q.set('ident_user',u);}
   if(m){q.set('model',m);}
+  var rid=document.getElementById('r-rid').value.trim();
+  if(rid){q.set('req_id',rid);}
   q.set('limit',document.getElementById('r-limit').value);
   api('GET','/api/requests?'+q.toString()).then(function(s){
     var srcSel=document.getElementById('r-source').value;
@@ -4934,6 +5723,9 @@ function loadAudit(){
       '<tr><td colspan="3" style="color:var(--muted)">（还没有审计记录）</td></tr>';
   }).catch(function(e){toast('加载失败：'+e.message,false);});
 }
+document.getElementById('al-export').onclick=function(){
+  window.open('/api/audit/export','_blank');
+};
 document.getElementById('al-load').onclick=loadAudit;
 
 // ---- 自动刷新只作用于当前标签页 ----
@@ -5121,7 +5913,7 @@ gateTabs();
 (function(){
   var h=(location.hash||'').replace('#','');
   if(h && document.querySelector('#tabs button[data-tab="'+h+'"]')) switchTab(h);
-  else switchTab('clients');
+  else switchTab('pool');
 })();
 </script>
 
@@ -5129,9 +5921,14 @@ gateTabs();
 /* Client-side EN/中文 toggle: swaps text nodes only; scripts/styles untouched. */
 (function(){
   var DICT = {
+    "接入":"Access","用户与计费":"Users & Billing","系统":"System",
+    "站点设置":"Site Settings","其他":"Other",
     "中转站控制台":"Relay Station Console","自动刷新":"Auto refresh","刷新":"Refresh",
     "客户端":"Clients","渠道":"Channels","下游令牌":"Tokens","接入策略":"Access Policy",
     "用户":"Users","请求":"Requests","用量":"Usage","审计":"Audit",
+    "外部用户库":"External Directory","外部源":"External Source","影子账号":"Shadow Accounts",
+    "模式":"Mode","端点":"Endpoint","缓存":"Cache","超时":"Timeout",
+    "权威源":"Authoritative Source","测试":"Test","同步":"Sync","连通性测试":"Connectivity Test",
     "接入客户端":"Connected Clients","添加渠道":"Add Channel","添加用户":"Add User",
     "调度与熔断":"Scheduling & Circuit Breaker","调度策略":"Scheduling Policy",
     "模型":"Model","模型映射":"Model Mapping","模型限制":"Model Whitelist",
@@ -5235,7 +6032,7 @@ gateTabs();
   out.textContent = '退出登录';
   out.className = 'ghost';
   out.onclick = function(){
-    fetch('/logout', {method: 'POST'}).then(function(){ location.reload(); });
+    fetch('/logout', {method: 'POST'}).then(function(){ setSid(''); location.reload(); });
   };
   h.appendChild(out);
 })();

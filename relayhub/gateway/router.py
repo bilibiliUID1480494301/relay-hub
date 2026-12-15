@@ -31,8 +31,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import upstream
-from .pool import KeyPool, UpstreamKey
-from .pool import PROTOCOL_ANTHROPIC, PROTOCOL_PASSTHROUGH
+from .pool import KeyPool, UpstreamKey, key_speaks
+from .pool import (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI_CHAT,
+                   PROTOCOL_OPENAI_RESPONSES, PROTOCOL_PASSTHROUGH)
 from .upstream import UpstreamError, call_embeddings
 
 
@@ -258,6 +259,7 @@ class KeyPoolRouter:
         fp: str | None = None,
         group: str | None = None,
         guard_scope: str | None = None,
+        prefer_protocol: str = "",
     ) -> RelayOutcome:
         candidates = self.pool.candidates(model, group=group)
         if not candidates:
@@ -266,6 +268,13 @@ class KeyPoolRouter:
                 self._no_candidate_reason(model),
                 status=503 if declared else 404,
             )
+        if prefer_protocol:
+            # 设备协议偏好（客户端设备档案可设协议）：**稳定分区**——会这门方言的排前面，
+            # 不会的垫底但不剔除（翻译管线兜底），各组内顺序保持 candidates
+            # 原有的 priority/策略排序不变。
+            speaking = [k for k in candidates if key_speaks(k, prefer_protocol)]
+            others = [k for k in candidates if not key_speaks(k, prefer_protocol)]
+            candidates = speaking + others
 
         attempts: list[str] = []
         skipped: list[str] = []
@@ -325,7 +334,11 @@ class KeyPoolRouter:
         candidates = [
             key
             for key in self.pool.candidates(model)
-            if key.protocol != PROTOCOL_ANTHROPIC
+            # embeddings 只有 OpenAI 协议形态：会说 openai-chat 的渠道才可参与
+            # （含声明了附加协议 openai-chat 的多协议渠道）。纯 anthropic 与
+            # gemini-api 渠道跳过——gemini 的向量接口是 embedContent，形态不同，
+            # 旧逻辑把它放进候选只会白打一次 401/404 还误触熔断。
+            if key_speaks(key, PROTOCOL_OPENAI_CHAT)
         ]
         if not candidates:
             declared = any(key.supports(model) for key in self.pool.keys)
@@ -356,6 +369,26 @@ class KeyPoolRouter:
         raise all_failed(attempts, last)
 
     # -- 内部 ------------------------------------------------------------
+
+    def responses_native_key(self, model: str,
+                             group: str | None = None) -> UpstreamKey | None:
+        """该模型有没有可用的原生 Responses 通道。
+
+        和 passthrough_key 一样，**必须在翻译之前**判定：一旦进了 IR，
+        input_audio / video_read / persistent 这些 Responses 独有字段就已经
+        丢了，再想直连也没东西可直连。
+        """
+        for key in self.pool.keys:
+            if getattr(key, "protocol", "") != PROTOCOL_OPENAI_RESPONSES:
+                continue
+            if not key.enabled or key.cooling_down_for(time.time()) > 0:
+                continue
+            if group and key.group != group:
+                continue
+            if key.models and model not in key.models:
+                continue
+            return key
+        return None
 
     def passthrough_key(self, model: str) -> UpstreamKey | None:
         """该模型是否有可用的直通渠道（站间同行）。

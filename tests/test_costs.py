@@ -203,3 +203,127 @@ def test_upstream_cost_splits_cache_read() -> None:
         price_cache_read_per_1k=0.001,
     )
     assert only_cache.upstream_cost(1000, 0, cache_read=1000) >= 1
+
+
+def test_gpt_6_3_astra_config_pins_long_context_tier() -> None:
+    """GPT-6.3 Astra：schema 与 6.2 一致，但 >272K 整条请求 2×/1.5×。
+
+    这条用例把接入时该填的数字钉住：单价不变而分档容易漏配，
+    漏了会让超长请求按半价记账（成本被低估一半）。
+    """
+    from relayhub import pricing
+    from relayhub.gateway.pool import UpstreamKey
+
+    # $8 / $40 每百万 → 每千 0.008 / 0.040；>272K 变 $16 / $60 → 2× / 1.5×
+    got = pricing.parse_unit_prices({
+        "in_per_1k": 0.008, "out_per_1k": 0.040,
+        "long_context_threshold": 272000,
+        "long_ctx_in_per_1k": 0.016, "long_ctx_out_per_1k": 0.060,
+    })
+    assert got["long_ctx_in_multiplier"] == 2.0
+    assert got["long_ctx_out_multiplier"] == 1.5
+
+    key = UpstreamKey(
+        key_id="gpt63", label="gpt-6.3-astra", base_url="http://up", api_key="x",
+        price_in_per_1k=0.008, price_out_per_1k=0.040,
+        price_cache_read_per_1k=0.0004,
+        long_context_threshold=272000,
+        long_ctx_in_multiplier=2.0, long_ctx_out_multiplier=1.5,
+    )
+    # 未达阈值：200×0.008 + 50×0.040 = 3.6，upstream_cost 向上取整 → 4
+    assert key.upstream_cost(200_000, 50_000) == 4
+    # 达到阈值：300×0.008×2 + 50×0.040×1.5 = 7.8 → 8
+    assert key.upstream_cost(300_000, 50_000) == 8
+
+
+def test_model_prices_override_and_fallback() -> None:
+    """按模型计价：命中 model_prices 用该模型单价，未命中回落站点价。
+
+    对标 new-api 的 model_ratio，但这里是**绝对单价**（点/千 token）：
+    ratio 要乘基准价、基准价一改所有模型跟着变；绝对价改一个是一个，
+    对"只有几个贵模型"的站更好核对。
+    """
+    from relayhub.gateway.users import User, UserPool
+
+    user = User(user_id="u1", username="a", password_hash="x", quota=10_000)
+    pool = UserPool(
+        users=[user], price_in_per_1k=1.0, price_out_per_1k=2.0,
+        model_prices={"gpt-6.3-astra": {"in": 8.0, "out": 40.0, "cache_in": 0.4}},
+    )
+    # 命中：1000 in + 1000 out = 8 + 40
+    assert pool.cost_of(user, 1000, 1000, model="gpt-6.3-astra") == 48.0
+    # 未命中：回落站点价 1 + 2
+    assert pool.cost_of(user, 1000, 1000, model="cheap-model") == 3.0
+    # 缓存读：模型自带 cache_in 优先于比例折算
+    # 600 命中 + 400 未命中 + 0 输出 = 600×0.4/1000 + 400×8/1000
+    assert round(pool.cost_of(user, 1000, 0, model="gpt-6.3-astra",
+                              cache_read=600), 8) == 3.44
+
+
+def test_model_prices_survive_roundtrip(tmp_path) -> None:
+    """model_prices 要能落盘再读回：否则重启就退回统一定价，没人会发现。"""
+    from relayhub.gateway.users import UserPool
+
+    p = tmp_path / "users.json"
+    pool = UserPool(price_in_per_1k=1.0, price_out_per_1k=2.0,
+                    model_prices={"m": {"in": 5.0, "out": 9.0}})
+    pool.save(p)
+    back = UserPool.load(p)
+    assert back.model_prices["m"]["in"] == 5.0
+    assert back.model_prices["m"]["out"] == 9.0
+
+
+def test_channel_model_costs_override_and_fallback() -> None:
+    """渠道也能按模型填上游成本：一个渠道常同时供贵模型和便宜模型。
+
+    只配渠道价会让成本报表把贵模型按便宜价算——利润虚高，而且没人会发现。
+    """
+    from relayhub.gateway.pool import UpstreamKey
+
+    key = UpstreamKey(
+        key_id="k", label="t", base_url="http://up", api_key="x",
+        model_prices={"gpt-6.3-astra": {"in": 8.0, "out": 40.0},
+                      "cheap": {"in": 1.0, "out": 2.0}},
+        price_in_per_1k=3.0, price_out_per_1k=6.0,
+    )
+    # 模型价：1000 in + 1000 out = 8 + 40
+    assert key.upstream_cost(1000, 1000, model="gpt-6.3-astra") == 48
+    # 未命中：回落渠道价 3 + 6
+    assert key.upstream_cost(1000, 1000, model="unknown") == 9
+    # 缓存读仍按输入价折算（模型未给 cache_read）
+    assert round(key.upstream_cost_yuan(1000, 0, cache_read=1000,
+                                        model="cheap"), 6) == 1.0
+
+
+def test_channel_model_costs_roundtrip(tmp_path) -> None:
+    from relayhub.gateway.pool import KeyPool, UpstreamKey
+
+    p = tmp_path / "pool.json"
+    key = UpstreamKey(key_id="k", label="t", base_url="http://up", api_key="x",
+                      model_prices={"m": {"in": 5.0, "out": 9.0, "cache_read": 0.5}})
+    KeyPool([key]).save(p)
+    back = KeyPool.load(p)
+    assert back.keys[0].model_prices["m"]["cache_read"] == 0.5
+    assert back.keys[0].upstream_cost(1000, 0, model="m") == 5
+
+
+def test_settle_unlimited_account_used_accounting() -> None:
+    """不限额度账号（quota=-1）的 used 记账：按实际用量累加，不能套"多退少补"。
+
+    预扣阶段对不限额账号直接 return True，used 没被加过；结算时若照搬
+    `used -= (pre - actual)`，会把 used 冲回 0——用量统计永远失真。
+    OSS 树上有人修了这个（10:36，未提交），私有树还没有，这条用例钉住它。
+    """
+    from relayhub.gateway.users import User, UserPool
+
+    pool = UserPool(users=[User(user_id="u1", username="a",
+                                password_hash="x", quota=-1, used=5.0)])
+    pool.settle("u1", pre=10.0, actual=4.0)
+    user = pool.users[0]
+    assert user.used == 9.0, f"used 应为 5+4=9，实际 {user.used}"
+    # 有限额账号走正常多退少补：used = max(0, used - (pre-actual))
+    pool2 = UserPool(users=[User(user_id="u2", username="b",
+                                 password_hash="x", quota=10_000, used=5.0)])
+    pool2.settle("u2", pre=10.0, actual=4.0)
+    assert pool2.users[0].used == 0.0  # 5 - 6 → 取 0
+    assert pool2.users[0].quota == 10_006.0  # 10000 + (pre-actual) = 多退 6

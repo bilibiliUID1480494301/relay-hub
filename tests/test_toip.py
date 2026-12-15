@@ -597,7 +597,7 @@ def test_plugin_logs_are_tagged_per_plugin(tmp_path: Path) -> None:
         assert entry["ok"] is True
         assert entry["status"] == 200
         assert entry["ip"]
-        assert entry["token"] == "app:demo"
+        assert entry["token"] == "app:demo#t1"  # token_label：名字#尾4
         # 目录结构与自述文件
         assert pluginlogs.daily_path(home, PLUGIN, time.time()).parent == pluginlogs.plugin_dir(home, PLUGIN)
         assert (pluginlogs.plugin_dir(home, PLUGIN) / "schema.json").is_file()

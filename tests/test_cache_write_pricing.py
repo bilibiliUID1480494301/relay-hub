@@ -30,8 +30,8 @@ def test_cache_creation_unconfigured_adds_nothing() -> None:
 
 def test_cache_creation_site_price() -> None:
     pool = _pool(cache_write_price_per_1k=3.75)
-    # 1000 输入 + 1000 写：10 + 3.75 → ceil(13.75) = 14
-    assert pool.cost_of(_user(), 1000, 0, cache_write=1000) == 14
+    # 1000 输入 + 1000 写：10 + 3.75 = 13.75（小数精确计费）
+    assert pool.cost_of(_user(), 1000, 0, cache_write=1000) == 13.75
 
 
 def test_cache_creation_channel_price_overrides_site() -> None:
@@ -44,5 +44,5 @@ def test_read_and_write_are_independent() -> None:
     """读 0.3 / 写 3.75 同时生效：命中部分按读价，写入部分按写价。"""
     pool = _pool(cache_read_price_per_1k=0.3, cache_write_price_per_1k=3.75)
     # 2000 输入其中 1500 命中：500×10/1000 + 1500×0.3/1000 + 1000×3.75/1000
-    # = 5 + 0.45 + 3.75 = 9.2 → 10
-    assert pool.cost_of(_user(), 2000, 0, cache_read=1500, cache_write=1000) == 10
+    # = 5 + 0.45 + 3.75 = 9.2（小数精确计费）
+    assert pool.cost_of(_user(), 2000, 0, cache_read=1500, cache_write=1000) == 9.2

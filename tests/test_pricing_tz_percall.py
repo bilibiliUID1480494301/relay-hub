@@ -56,8 +56,8 @@ def test_cache_hit_input_is_discounted():
 
 def test_partial_cache_hit_is_proportional():
     pool = UserPool(price_in_per_1k=10.0, price_out_per_1k=0.0, cache_read_ratio=0.1)
-    # 一半命中：5 + 0.5 = 5.5 → 向上取整 6
-    assert pool.cost_of(_user(), 1000, 0, cache_read=500) == 6
+    # 一半命中：5 + 0.5 = 5.5（小数精确计费）
+    assert pool.cost_of(_user(), 1000, 0, cache_read=500) == 5.5
 
 
 def test_cache_read_cannot_exceed_input():
@@ -105,7 +105,7 @@ def test_cache_write_is_billed_at_its_own_price():
     pool = UserPool(price_in_per_1k=10.0, price_out_per_1k=0.0,
                     cache_write_price_per_1k=12.5)
     # 1000 输入 + 1000 写入：10 + 12.5 → 向上取整 23
-    assert pool.cost_of(_user(), 1000, 0, cache_write=1000) == 23
+    assert pool.cost_of(_user(), 1000, 0, cache_write=1000) == 22.5
 
 
 def test_cache_write_defaults_to_free():

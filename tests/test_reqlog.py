@@ -127,7 +127,7 @@ def test_gateway_logs_rejected_requests_with_token_identity(tmp_path: Path) -> N
 
     entries = reqlog.tail(path)
     assert [e["status"] for e in entries] == [404, 401]
-    assert entries[0]["token"] == "app-a"
+    assert entries[0]["token"] == "app-a#t1"  # token_label：名字#尾4
     assert entries[0]["reason"] == "unknown model"
     assert entries[1]["token"] == "master", "无效令牌的 401 记不到设备名，归 master 层"
 

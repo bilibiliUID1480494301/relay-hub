@@ -176,6 +176,12 @@ def _cmd_serve(argv: list[str]) -> int:
              "默认值只用于本机演示，**公网模式不接受它**",
     )
     parser.add_argument(
+        "--admin-token",
+        default="",
+        help="启用并入网关的管理面（/_admin），并设它的访问 token（X-Admin-Token 或 ?token=）。"
+             "不传则不挂载管理面——沙箱只有一个端口时用这个把号池/用户管理面开在同端口上。",
+    )
+    parser.add_argument(
         "--event-delay",
         type=float,
         default=0.0,
@@ -374,6 +380,13 @@ def _cmd_serve(argv: list[str]) -> int:
         policy=policy_module.PolicyStore(paths.policy_path()),
         pair_mode=args.pair_mode,
     )
+    # 管理面并入网关：--admin-token 给了就把 AdminHandler 的路由挂到 /_admin 前缀。
+    # 沙箱只给一个 HTTP 端口，独立 admin 进程（8801）起不来，这是唯一能访问管理面的方式。
+    if args.admin_token:
+        server.admin_enabled = True
+        server.admin_token = args.admin_token
+        if args.pool:
+            server.pool_path = Path(args.pool).resolve()
     responder = None
     if args.discover:
         responder = discovery_module.DiscoveryResponder(

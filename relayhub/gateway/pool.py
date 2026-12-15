@@ -31,8 +31,23 @@ PROTOCOL_GEMINI_API = "gemini-api"
 # 站间直通：不翻译，按下游路径原样转发给配对站点。
 # 与其它协议的区别只在「发什么」：别的协议发翻译后的 IR，这个发原始字节。
 PROTOCOL_PASSTHROUGH = "relayhub-passthrough"
+# 原生 Responses 通道：报文原样转发，只旁路解析 usage 计费。
+# 它**只接 /v1/responses**，绝不能参与普通 chat/messages 选路。
+PROTOCOL_OPENAI_RESPONSES = "openai-responses"
 SUPPORTED_PROTOCOLS = (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI_CHAT,
-                       PROTOCOL_GEMINI_API, PROTOCOL_PASSTHROUGH)
+                       PROTOCOL_GEMINI_API, PROTOCOL_PASSTHROUGH,
+                       PROTOCOL_OPENAI_RESPONSES)
+
+
+def key_speaks(key: object, protocol: str) -> bool:
+    """渠道能不能直接说 protocol 这门方言。
+
+    getattr 兜底：router 的候选可能来自测试替身/旧版本反序列化，
+    没有 protocols 字段时按「只说主协议」处理。
+    """
+    if protocol == getattr(key, "protocol", ""):
+        return True
+    return protocol in tuple(getattr(key, "protocols", ()) or ())
 
 # 鉴权头模式：auto=按协议默认（anthropic→x-api-key，openai→Bearer）；
 # bearer=强制 Authorization: Bearer（部分上游要求 Bearer 而不是 x-api-key）。
@@ -138,6 +153,31 @@ class Usage:
         self.tokens_out += max(0, int(tokens_out))
 
 
+def _clean_model_costs(raw: object) -> dict[str, dict[str, float]]:
+    """清洗渠道级按模型成本：只留正数单价，键统一成 in/out/cache_read。
+
+    与用户侧 model_prices 同一套形状，但语义是**上游成本**，不是扣点。
+    """
+    out: dict[str, dict[str, float]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for model, spec in raw.items():
+        name = str(model or "").strip()
+        if not name or not isinstance(spec, dict):
+            continue
+        cleaned: dict[str, float] = {}
+        for key in ("in", "out", "cache_read", "cache_write"):
+            try:
+                value = float(spec.get(key) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                cleaned[key] = value
+        if cleaned:
+            out[name] = cleaned
+    return out
+
+
 @dataclass
 class UpstreamKey:
     key_id: str
@@ -145,6 +185,12 @@ class UpstreamKey:
     base_url: str
     api_key: str
     protocol: str = PROTOCOL_ANTHROPIC
+    # 附加协议：该上游除主协议外还能直接说的「方言」。
+    # 场景：new-api / 聚合站同时收 /v1/messages 与 /v1/chat/completions，
+    # 声明后路由把它当两种协议的候选（embeddings 可用性、设备协议偏好
+    # 都按 speaks() 判定）。**只影响选路偏好，不改变出站翻译**——出站
+    # 报文仍按主协议构造，翻译管线不动。空 = 只会说主协议。
+    protocols: tuple[str, ...] = ()
     models: tuple[str, ...] = ()
     model_windows: dict[str, int] = field(default_factory=dict)
     # 模型映射（对标 new-api channel model_mapping）：对外名 → 上游真名。
@@ -183,6 +229,10 @@ class UpstreamKey:
     long_context_threshold: int = 0
     long_ctx_in_multiplier: float = 1.0
     long_ctx_out_multiplier: float = 1.0
+    # 按模型的上游成本（每 1k token）：{"gpt-6.3-astra": {"in": 8.0, "out": 40.0}}。
+    # 一个渠道常常同时供贵模型和便宜模型，只有一个价会让成本报表错得离谱。
+    # 未命中的模型回落下面的渠道级单价。
+    model_prices: dict[str, dict[str, float]] = field(default_factory=dict)
     price_in_per_1k: float = 0.0
     price_out_per_1k: float = 0.0
     # 缓存命中输入的单价（每 1k token）。0 = 未配置，按输入价算（保守，不低估）。
@@ -212,10 +262,21 @@ class UpstreamKey:
     def __post_init__(self) -> None:
         if self.protocol not in SUPPORTED_PROTOCOLS:
             raise PoolError(f"不支持的协议 {self.protocol}，可选 {SUPPORTED_PROTOCOLS}")
+        bad = [p for p in self.protocols if p not in SUPPORTED_PROTOCOLS]
+        if bad:
+            raise PoolError(f"不支持的附加协议 {bad}，可选 {SUPPORTED_PROTOCOLS}")
+        # 主协议不重复出现在附加里；保持声明顺序，去重（dict.fromkeys 保序）
+        self.protocols = tuple(dict.fromkeys(
+            p for p in self.protocols if p and p != self.protocol
+        ))
         if not self.base_url.strip():
             raise PoolError("base_url 不能为空")
         if self.weight < 1:
             raise PoolError("weight 必须 >= 1")
+
+    def speaks(self, protocol: str) -> bool:
+        """该渠道能不能直接说 protocol 这门方言（主协议或附加协议任一）。"""
+        return protocol == self.protocol or protocol in self.protocols
 
     # -- 查询 ------------------------------------------------------------
 
@@ -264,12 +325,23 @@ class UpstreamKey:
             return 1.0   # 周末/非指定星期：按谷价
         return float(self.peak_multiplier)
 
+    def _model_prices(self, model: str | None) -> tuple[float, float, float]:
+        """取 (输入价, 输出价, 缓存读价)：模型级优先，否则渠道级。"""
+        spec = self.model_prices.get(str(model or "").strip()) if model else None
+        if not spec:
+            return (self.price_in_per_1k, self.price_out_per_1k,
+                    self.price_cache_read_per_1k)
+        return (float(spec.get("in", self.price_in_per_1k)),
+                float(spec.get("out", self.price_out_per_1k)),
+                float(spec.get("cache_read", self.price_cache_read_per_1k) or 0.0))
+
     def upstream_cost(
         self,
         tokens_in: int,
         tokens_out: int,
         ts: float | None = None,
         cache_read: int = 0,
+        model: str | None = None,
     ) -> int:
         """本次转发在上游的成本估计（点，向上取整）。
 
@@ -279,48 +351,43 @@ class UpstreamKey:
         """
         if self.cost_multiplier <= 0:
             return 0
-        if (
-            not self.price_in_per_1k
-            and not self.price_out_per_1k
-            and not self.price_cache_read_per_1k
-        ):
+        price_in, price_out, price_cache = self._model_prices(model)
+        if not price_in and not price_out and not price_cache:
             return 0
         in_mult, out_mult = self.long_context_multipliers(tokens_in)
         # 缓存命中那部分输入按缓存价算（上游本来就收得少）；没配缓存价就按输入价，
         # 宁可高估也不低估——低估会让超卖预警提前失效。
         cached = max(0, min(int(cache_read or 0), int(tokens_in or 0)))
         fresh_in = max(0, int(tokens_in or 0) - cached)
-        cache_price = self.price_cache_read_per_1k or self.price_in_per_1k
+        cache_price = price_cache or price_in
         base = (
-            fresh_in / 1000.0 * self.price_in_per_1k * in_mult
+            fresh_in / 1000.0 * price_in * in_mult
             + cached / 1000.0 * cache_price * in_mult
-            + tokens_out / 1000.0 * self.price_out_per_1k * out_mult
+            + tokens_out / 1000.0 * price_out * out_mult
         )
         if base <= 0:
             return 0
         return max(1, math.ceil(base * self.cost_multiplier * self.peak_multiplier_at(ts)))
 
     def upstream_cost_yuan(self, tokens_in: int, tokens_out: int,
-                           ts: float | None = None, cache_read: int = 0) -> "money.Decimal":
+                           ts: float | None = None, cache_read: int = 0,
+                           model: str | None = None) -> "money.Decimal":
         """按牌价算出的成本（元），精确到 9 位小数。
 
         与 `cost()` 的区别：`cost()` 是**扣额度的整数单位**（向上取整，宁多勿少）；
         这里给的是**钱的原始值**，用于逐笔对账——取整之后就无法还原真实成本。
         """
-        if (
-            not self.price_in_per_1k
-            and not self.price_out_per_1k
-            and not self.price_cache_read_per_1k
-        ):
+        price_in, price_out, price_cache = self._model_prices(model)
+        if not price_in and not price_out and not price_cache:
             return money.ZERO
         in_mult, out_mult = self.long_context_multipliers(tokens_in)
         cached = max(0, min(int(cache_read or 0), int(tokens_in or 0)))
         fresh_in = max(0, int(tokens_in or 0) - cached)
-        cache_price = self.price_cache_read_per_1k or self.price_in_per_1k
+        cache_price = price_cache or price_in
         base = (
-            money.d(fresh_in) / money.d(1000) * money.d(self.price_in_per_1k) * money.d(in_mult)
+            money.d(fresh_in) / money.d(1000) * money.d(price_in) * money.d(in_mult)
             + money.d(cached) / money.d(1000) * money.d(cache_price) * money.d(in_mult)
-            + money.d(tokens_out) / money.d(1000) * money.d(self.price_out_per_1k) * money.d(out_mult)
+            + money.d(tokens_out) / money.d(1000) * money.d(price_out) * money.d(out_mult)
         )
         return money.q9(base * money.d(self.cost_multiplier) * money.d(self.peak_multiplier_at(ts)))
 
@@ -329,6 +396,7 @@ class UpstreamKey:
     def to_dict(self) -> dict:
         data = asdict(self)
         data["models"] = list(self.models)
+        data["protocols"] = list(self.protocols)
         return data
 
     @classmethod
@@ -340,6 +408,7 @@ class UpstreamKey:
             base_url=str(raw["base_url"]),
             api_key=str(raw.get("api_key", "")),
             protocol=str(raw.get("protocol", PROTOCOL_ANTHROPIC)),
+            protocols=tuple(str(p) for p in (raw.get("protocols") or ())),
             models=tuple(raw.get("models") or ()),
             model_mapping={
                 str(k): str(v) for k, v in (raw.get("model_mapping") or {}).items()
@@ -357,6 +426,7 @@ class UpstreamKey:
             long_context_threshold=int(raw.get("long_context_threshold", 0) or 0),
             long_ctx_in_multiplier=float(raw.get("long_ctx_in_multiplier", 1.0) or 1.0),
             long_ctx_out_multiplier=float(raw.get("long_ctx_out_multiplier", 1.0) or 1.0),
+            model_prices=_clean_model_costs(raw.get("model_prices")),
             price_in_per_1k=float(raw.get("price_in_per_1k", 0.0) or 0.0),
             price_out_per_1k=float(raw.get("price_out_per_1k", 0.0) or 0.0),
             price_cache_read_per_1k=float(raw.get("price_cache_read_per_1k", 0.0) or 0.0),
@@ -527,7 +597,11 @@ class KeyPool:
         组内再按策略（round_robin / least_failures / most_credits）排序。
         """
         now = self._clock()
-        usable = [k for k in self.keys if k.supports(model) and k.is_available(now)]
+        usable = [k for k in self.keys
+                  if k.supports(model) and k.is_available(now)
+                  # 原生 Responses 通道只接 /v1/responses：混进普通选路会把
+                  # chat 请求也丢给它，那边根本没有 /chat/completions 语义。
+                  and getattr(k, "protocol", "") != PROTOCOL_OPENAI_RESPONSES]
         if group:
             # 组隔离：组内全灭就明说（503），不悄悄去别的组抓替身。
             usable = [k for k in usable if k.group == group]
@@ -723,6 +797,7 @@ def key_from_spec(raw: dict) -> UpstreamKey:
         base_url=base_url,
         api_key=api_key,
         protocol=str(raw.get("protocol", PROTOCOL_ANTHROPIC)),
+        protocols=tuple(str(p) for p in (raw.get("protocols") or ())),
         models=tuple(raw.get("models") or ()),
         model_mapping=dict(raw.get("model_mapping") or {}),
         priority=int(raw.get("priority", 0) or 0),

@@ -50,6 +50,7 @@ from . import e2e as e2e_module
 from . import mcp as mcp_module
 from . import clients as clients_module
 from . import pluginlogs
+from . import extern_users as extern_module
 from . import landing as landing_module
 from . import reqlog
 from . import usageagg as usageagg_module
@@ -61,8 +62,18 @@ from . import responses_api
 from . import toip as toip_module
 from .router import RelayOutcome, RouterError
 
+# 管理面并入网关：AdminHandler 的路由方法以 mixin 方式复用（放在 MRO 后面，
+# 冲突方法仍走网关自己的实现）。沙箱只给一个 HTTP 端口，独立 8801 进程起不来，
+# 于是用 /_admin 前缀把号池/用户管理面挂到网关同端口上。
+from .admin import AdminHandler as _AdminHandler  # noqa: E402
+
+ADMIN_MOUNT = "/_admin"
+
+
 ident_module = None  # 未安装客户端扩展包时的占位：身份头整段跳过
 from .tokens import (
+    clean_token_name,
+    token_label,
     SCOPE_TEST,
     DownstreamToken,
     TokenError,
@@ -78,6 +89,7 @@ from .upstream import (
 )
 from .users import RedeemStore, UserError, UserStore
 from .users import can as user_can
+from . import users as users_module
 
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -1530,6 +1542,21 @@ function renderKeys(){
       +'</div>'
     :'<p class="sub">已达上限 '+limit+' 把，删掉不用的再建。</p>';
 }
+function showSecret(title,secret){
+  document.getElementById('secTitle').textContent=title;
+  var inp=document.getElementById('secVal');inp.value=secret;
+  var m=document.getElementById('secretModal');m.style.display='flex';
+  setTimeout(function(){inp.focus();inp.select();},50);
+}
+function copySecret(){
+  var inp=document.getElementById('secVal'),b=document.getElementById('secCopy');
+  var done=function(){b.textContent='已复制 ✓';setTimeout(function(){b.textContent='复制';},1500);};
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(inp.value).then(done).catch(function(){fallback();});}
+  else fallback();
+  function fallback(){inp.select();try{document.execCommand('copy');done();}catch(e){/* 全选了，用户可 Ctrl+C */}}
+}
+function closeSecret(){document.getElementById('secretModal').style.display='none';}
+
 async function createKey(){
   var body={name:(document.getElementById('k-name').value||'').trim(),
     quota_tokens:parseInt(document.getElementById('k-quota').value,10)||0,
@@ -1540,7 +1567,7 @@ async function createKey(){
   var j=await api('/api/user/tokens',body);
   if(!j.ok){alert(j.error||'创建失败');return;}
   ME.keys=j.tokens;renderKeys();
-  alert('已创建，明文只显示这一次（请立即复制）：'+String.fromCharCode(10,10)+j.token);
+  showSecret('密钥已创建',j.token);
 }
 async function toggleKey(el){
   var j=await api('/api/user/tokens/update',{token_id:el.dataset.id,enabled:el.dataset.next==='true'});
@@ -1691,7 +1718,7 @@ async function doRotate(){
   if(!confirm('重置主 Key？旧 Key 立即失效。'))return;
   var j=await api('/api/user/rotate-key',{});
   if(!j.ok){alert(j.error||'操作失败');return;}
-  alert('新主 Key（只显示这一次）：'+String.fromCharCode(10,10)+j.token);
+  showSecret('新主 Key',j.token);
 }
 
 /* ---------- 公告 ---------- */
@@ -1732,6 +1759,22 @@ document.getElementById('pw-go').onclick=changePassword;
 document.getElementById('sess-revoke').onclick=revokeSessions;
 document.getElementById('em-go').onclick=bindEmail;
 boot();
+</script>
+<div id="secretModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99;align-items:center;justify-content:center">
+ <div style="background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:14px;padding:20px;max-width:560px;width:92%;box-shadow:0 8px 30px rgba(0,0,0,.25)">
+  <h3 style="margin:0 0 6px" id="secTitle"></h3>
+  <p class="sub" style="margin:0 0 10px">明文只显示这一次，关闭后无法再查看，请先复制保存。</p>
+  <div class="row">
+   <input id="secVal" readonly style="flex:1 1 auto;font-family:monospace;font-size:13px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px">
+   <button id="secCopy">复制</button>
+  </div>
+  <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="ghost" id="secClose">我已保存，关闭</button></div>
+ </div>
+</div>
+<script>
+document.getElementById('secCopy').onclick=copySecret;
+document.getElementById('secClose').onclick=closeSecret;
+document.getElementById('secretModal').addEventListener('click',function(e){if(e.target===this)closeSecret();});
 </script>
 </body></html>
 """
@@ -1846,7 +1889,15 @@ def _drop_peer_conn(key: str) -> None:
             pass
 
 
-class RelayHandler(BaseHTTPRequestHandler):
+class RelayHandler(_AdminHandler):
+    """网关 handler。继承 AdminHandler 以复用管理面路由。
+
+    AdminHandler 本身是 BaseHTTPRequestHandler 的子类。本类自己定义的同名方法
+    （do_GET/POST、_send_json/_send_html/_error/_read_json/_site_name、
+    log_message/version_string、end_headers/do_OPTIONS）在 MRO 中优先，仍是网关版
+    ——带 CORS、请求体排空、Request-ID 回显。只有 admin 独有的路由方法
+    （_state/_login/_handle/…）落到 AdminHandler 那里，供 /_admin 前缀复用。
+    """
     protocol_version = "HTTP/1.1"
     # 结构不变量计数器：请求结束时请求体还没读完的次数。
     # 正常情况下恒为 0（拒绝路径也会先 drain）；>0 说明关连接时会变 RST，
@@ -1865,6 +1916,33 @@ class RelayHandler(BaseHTTPRequestHandler):
         扫端口的人拿它直接查该版本有哪些 CVE 可用。这是免费信息，别送。
         """
         return self.server_version
+
+    def end_headers(self) -> None:
+        """所有响应都带 CORS 头（含错误响应与 SSE）。
+
+        带 WebView/浏览器内核的第三方客户端会先发 OPTIONS 预检，
+        预检和实际请求都必须带这些头，否则浏览器会拦掉响应。
+        """
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, X-RelayHub-Key, X-Share-Code, "
+            "X-Request-ID",
+        )
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "86400")
+        super().end_headers()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        """CORS 预检：回 204，不鉴权。
+
+        标准库 `BaseHTTPRequestHandler` 没实现 OPTIONS，默认回
+        `501 Unsupported method`——很多第三方 APP 拿到就直接报「HTTP 501」，
+        正式 POST 根本没发出去。
+        """
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     @property
     def router(self) -> Any:
@@ -1905,6 +1983,11 @@ class RelayHandler(BaseHTTPRequestHandler):
     @property
     def redeem(self) -> RedeemStore | None:
         return getattr(self.server, "redeem", None)  # type: ignore[attr-defined]
+
+    @property
+    def extern(self) -> Any:
+        """外部用户库目录（None = 未配置路径/未启用）。"""
+        return getattr(self.server, "extern", None)  # type: ignore[attr-defined]
 
     @property
     def loop_guard(self) -> LoopGuard:
@@ -2041,8 +2124,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         """
         # master 令牌没有名字，但请求日志里就写作 "master"——用同一口径，
         # 否则 master 调 /v1/usage 永远是 0，看起来像"没有用量"。
-        token_name = str(getattr(identity, "name", "") or "")
-        if not token_name:
+        # 与 reqlog 的 token 字段同一口径（token_label：名字#尾4）。
+        if identity is not None:
+            token_name = token_label(identity)
+        else:
             # master 走的是 api_key，identity 可能是 None——请求日志里仍记作
             # "master"，这里必须用同一口径，否则 master 查用量永远是 0。
             token_name = "master"
@@ -2093,7 +2178,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         empty = {"requests": 0, "tokens_in": 0, "tokens_out": 0,
                  "cache_read": 0, "cost": 0, "cache_hit_rate": 0.0}
         names = {
-            t.name
+            token_label(t)
             for t in (self.tokens.pool.tokens if self.tokens else [])
             if t.user_id == user.user_id
         }
@@ -2129,6 +2214,72 @@ class RelayHandler(BaseHTTPRequestHandler):
         }
         return recent, usage
 
+    # -- 外部用户库（登录兜底）---------------------------------------------
+    def _extern_authoritative(self) -> bool:
+        """有源声明「本站账号归外部库管」时，本地注册必须关掉。"""
+        directory = getattr(self, "extern", None)
+        if directory is None:
+            return False
+        try:
+            return any(
+                src.enabled and src.authoritative for src in directory.sources()
+            )
+        except Exception:  # noqa: BLE001 - 配置坏掉时按「不是权威源」处理
+            return False
+
+    def _extern_login(self, account: str, secret: str) -> tuple[Any, str, str]:
+        """本地密码验不过时问外部库，成功则 upsert 影子账号。
+
+        返回 (user | None, 源名, verdict)，verdict ∈ ok / rejected /
+        unavailable / none。**fail-closed**：任何异常都当 rejected 或
+        unavailable，绝不放行。
+        """
+        directory = getattr(self, "extern", None)
+        if directory is None or not account or not secret:
+            return None, "", "none"
+        try:
+            verdict = directory.validate(account, secret)
+        except Exception:  # noqa: BLE001 - 外部模块异常不该把登录打成 500
+            return None, "", "unavailable"
+        if not verdict.handled:
+            return None, "", "none"
+        if verdict.unavailable:
+            return None, "", "unavailable"
+        source = verdict.source
+        label = (source.label or source.source_id) if source is not None else ""
+        identity = verdict.identity
+        if not verdict.ok or identity is None or source is None:
+            return None, label, "rejected"
+        if not identity.enabled:
+            # 源里停用了：不建影子会话，也不回「账号已停用」这种可探测文案
+            return None, label, "rejected"
+        try:
+            user = self._provision_extern(source, identity)
+        except Exception:  # noqa: BLE001 - 落盘失败同样 fail-closed
+            return None, label, "unavailable"
+        # 站长在本地手工停用的影子账号：外部库说「他还在」也不放行——
+        # 本地停用是明确的封禁动作，不能被一次成功校验悄悄覆盖。
+        if user is not None and not getattr(user, "enabled", True):
+            return None, label, "rejected"
+        return user, label, "ok" if user is not None else "rejected"
+
+    def _provision_extern(self, source: Any, identity: Any) -> Any:
+        """外部身份 → 本地影子账号（按 源 + 外部ID 对齐，改名不重复建号）。"""
+
+        def change(pool: Any) -> Any:
+            user, _created = users_module.ensure_extern_user(
+                pool,
+                source_id=source.source_id,
+                source_label=source.label,
+                extern_uid=identity.user_id,
+                name=identity.name,
+                group=identity.group,
+                quota=identity.quota,
+            )
+            return user
+
+        return self.users.apply(change)
+
     def _handle_panel_api(self, path: str) -> None:
         """用户面板 API。/api/auth/* 无需会话；/api/user/* 需要会话。"""
         if self.users is None:
@@ -2142,6 +2293,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._auth_reset()
                 return
             if path == "/api/auth/register":
+                if self._extern_authoritative():
+                    # 影子账号由外部库创建；本地再开注册 = 两套账号并存，
+                    # 站长要的是「统一入口」，这里必须堵死。
+                    self._send_json(
+                        403,
+                        {"ok": False,
+                         "error": "本站账号由外部用户库统一管理，请用原系统账号直接登录"},
+                    )
+                    return
                 body = self._read_json() or {}
                 cfg = mailer_module.load_config(paths.mail_path())
                 email = mailer_module.clean_email(body.get("email"))
@@ -2201,6 +2361,19 @@ class RelayHandler(BaseHTTPRequestHandler):
                 account = str(body.get("username") or body.get("u") or "")
                 secret = str(body.get("password") or body.get("p") or "")
                 user = self.users.verify(account, secret)
+                via = "local" if user is not None else ""
+                if user is None:
+                    # 本地没有这个号 / 密码不符 → 问外部用户库（若配了源）。
+                    user, via, verdict = self._extern_login(account, secret)
+                    if verdict == "unavailable":
+                        # fail-closed：外部库挂了就说「暂时不可用」，绝不放行；
+                        # 但也不说清是哪个源/什么错——那是运维视角（面板 status）。
+                        self._send_json(
+                            503,
+                            {"ok": False,
+                             "error": "登录服务暂时不可用，请稍后再试"},
+                        )
+                        return
                 if user is None:
                     # 登录失败也留痕（含 IP）：撞库/爆破在这里能看出来
                     audit_module.record(
@@ -2208,6 +2381,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         path=paths.audit_path(),
                         username=str(body.get("username") or body.get("u") or "")[:32],
                         ip=self.client_address[0],
+                        via=via or ("extern" if verdict == "rejected" else "local"),
                     )
                     self._send_json(401, {"ok": False, "error": "用户名或密码错误"})
                     return
@@ -2216,11 +2390,14 @@ class RelayHandler(BaseHTTPRequestHandler):
                     path=paths.audit_path(),
                     username=user.username,
                     ip=self.client_address[0],
+                    via=via,
                 )
                 sid = self._issue_session(user.user_id)
                 self._send_json(
                     200,
-                    {"ok": True, "username": user.username},
+                    # via 让前端能提示「本次登录由外部用户库放行」以及实际账号名
+                    # （外部库里叫 zhang@corp，本地可能被去重成 zhang-corp）
+                    {"ok": True, "username": user.username, "via": via},
                     cookie=sid,
                     cookie_max_age=int(self.SESSION_TTL),
                 )
@@ -2384,7 +2561,8 @@ class RelayHandler(BaseHTTPRequestHandler):
     ) -> None:
         """写一条请求明细。终端只有一个：本方法不该被同一请求调两次。"""
         if identity is not None:
-            who = identity.name
+            # 名字#尾4：纯名字归因有歧义（重名/不可见名，见 token_label 文档）
+            who = token_label(identity)
         elif self.api_key or (self.tokens and self.tokens.pool.tokens):
             who = "master"
         else:
@@ -2515,10 +2693,19 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _send_html(self, html: str) -> None:
         html = site_module.render(html, self._site_name())
+        if getattr(self, "_in_admin", False):
+            html = (html
+                    .replace("fetch('/login'", f"fetch('{ADMIN_MOUNT}/login'")
+                    .replace("fetch('/logout'", f"fetch('{ADMIN_MOUNT}/logout'")
+                    .replace("fetch(path,opt)", f"fetch('{ADMIN_MOUNT}'+path,opt)")
+                    .replace("location.href='/'", f"location.href='{ADMIN_MOUNT}/'")
+                    .replace("location.href='/api/requests?'",
+                             f"location.href='{ADMIN_MOUNT}/api/requests?'"))
         raw = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2544,7 +2731,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 {"error": {"message": message, "type": kind, "code": code, "request_id": rid}},
             )
         else:
-            self._send_json(status, {"type": "error", "error": {"type": kind, "message": message}})
+            # Anthropic 形错误体同样带 request_id：客户端拿 500 来问"哪条"，
+            # 不能只有 OpenAI 形的用户能对上号。
+            self._send_json(status, {"type": "error", "error": {
+                "type": kind, "message": message, "request_id": rid}})
 
     def _supplied_credential(self) -> str:
         """接受 Anthropic 的 x-api-key，也接受 OpenAI 的 Authorization: Bearer。
@@ -2591,6 +2781,183 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return (int(m_in.group(1)) if m_in else 0,
                         int(m_out.group(1)) if m_out else 0)
         return (max(1, len(raw_body) // 4), max(0, out_bytes // 4))
+
+    @staticmethod
+    def _responses_usage_from_frame(frame: bytes, prev: dict | None) -> dict | None:
+        """从一帧 SSE 里取 usage：只有 response.completed 带最终用量。"""
+        for line in frame.split(b"\n"):
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                data = json.loads(line[5:].strip() or b"{}")
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get("type") == "response.completed":
+                usage = (data.get("response") or {}).get("usage")
+                if isinstance(usage, dict):
+                    return usage
+        return prev
+
+    def _relay_responses_native(self, key: Any, streaming: bool, identity: Any,
+                                started: float, model: str, dialect: str) -> None:
+        """原生 Responses 通道：字节直通 + 旁路计费。
+
+        为什么必须直通：Responses 的事件帧（response.*）不是 chat chunk，
+        过一遍 IR 等于把 input_audio / video_read / persistent 这些没有
+        Anthropic 对应物的字段全部丢掉。
+
+        计费口径：只认 response.completed.usage（input_tokens / output_tokens /
+        input_tokens_details.cached_tokens）。内置工具调用（web_search_call 等）
+        是上游按次收的钱，不混进 token 单价——目前不单独记账，日志里留了
+        tool 计数位。
+        """
+        import urllib.error
+        import urllib.request
+
+        raw_body = getattr(self, "_last_raw_body", b"")
+        pre = 0
+        fresh = None
+        if identity is not None and identity.user_id and self.users:
+            fresh = self.users.pool.get(identity.user_id)
+            if fresh is not None:
+                est_input = max(1, len(raw_body) // 4)
+                est_cost = self.users.pool.cost_of(fresh, est_input, 0, ts=started, model=model)
+                if fresh.quota == 0 or (est_cost > 0 and fresh.quota < est_cost):
+                    self._error(
+                        429,
+                        f"用户 {fresh.username} 额度不足：本请求预估 {est_cost} 点，"
+                        f"余额 {fresh.quota} 点。请兑换或联系管理员",
+                        "rate_limit_error", dialect,
+                    )
+                    self._log_request(
+                        started=started, dialect=dialect, model=model,
+                        identity=identity, ok=False, status=429,
+                        reason="quota exhausted (pre-consume)",
+                    )
+                    return
+                if self.users.pre_consume(identity.user_id, est_cost):
+                    pre = est_cost
+
+        url = str(key.base_url or "").rstrip("/") + "/responses"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if streaming else "application/json",
+            # 必须带 UA：留空用 urllib 默认指纹会被 Cloudflare 按 1010 拦掉，
+            # 表现为"上游 403"，其实跟 key、跟模型都没关系。
+            "User-Agent": "relayhub-native-responses/1.0",
+        }
+        if getattr(key, "api_key", ""):
+            headers["Authorization"] = f"Bearer {key.api_key}"
+        for name, value in (getattr(key, "extra_headers", None) or {}).items():
+            headers[name] = value
+
+        def refund(reason: str) -> None:
+            if pre and identity is not None and identity.user_id and self.users:
+                self.users.settle(identity.user_id, pre, 0)
+            self._record(identity, False)
+            self._log_request(
+                started=started, dialect=dialect, model=model, identity=identity,
+                ok=False, status=502, reason=reason[:200], channel=key.label,
+            )
+
+        try:
+            request = urllib.request.Request(url, data=raw_body, method="POST",
+                                             headers=headers)
+            # UpstreamKey 没有 timeout 字段：用 getattr 兜底，别让 AttributeError
+            # 被下面的 except Exception 当成"上游不可用"吞掉（表现是 502 + 全退款）
+            response = urllib.request.urlopen(
+                request, timeout=float(getattr(key, "timeout", 0) or 120))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except OSError:
+                pass
+            refund(f"upstream {exc.code}: {detail}")
+            self._error(502 if exc.code >= 500 else exc.code,
+                        f"上游返回 {exc.code}：{detail}", "api_error", dialect)
+            return
+        except Exception as exc:  # noqa: BLE001 - 网络层任何异常都要退款
+            refund(f"{type(exc).__name__}: {exc}")
+            self._error(502, f"上游不可用：{type(exc).__name__}", "api_error", dialect)
+            return
+
+        usage: dict | None = None
+        ok = True
+        try:
+            if streaming:
+                self._begin_sse()
+                pending = b""
+                while True:
+                    chunk = response.read(2048)
+                    if not chunk:
+                        break
+                    self._write_chunk(chunk)
+                    pending += chunk
+                    while b"\n\n" in pending:
+                        frame, pending = pending.split(b"\n\n", 1)
+                        usage = self._responses_usage_from_frame(frame, usage)
+            else:
+                raw = response.read()
+                try:
+                    payload = json.loads(raw.decode("utf-8", "replace"))
+                    usage = payload.get("usage") if isinstance(payload, dict) else None
+                except ValueError:
+                    payload = None
+                if payload is None:
+                    ok = False
+                else:
+                    self.send_response(200)
+                    self._echo_request_id()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+        except Exception:  # noqa: BLE001 - 已开始写流，只能收尾计费
+            ok = False
+        finally:
+            if streaming:
+                try:
+                    self._end_chunks()
+                except OSError:
+                    pass
+            try:
+                response.close()
+            except OSError:
+                pass
+
+        usage = usage or {}
+        tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        details = usage.get("input_tokens_details") or {}
+        cache_read = int((details.get("cached_tokens") if isinstance(details, dict) else 0) or 0)
+        cost = 0
+        if fresh is not None and identity is not None and identity.user_id:
+            if ok:
+                cost = self.users.pool.cost_of(
+                    fresh, tokens_in, tokens_out, ts=started, cache_read=cache_read,
+                    channel_ratio=getattr(key, "cache_read_ratio", None),
+                    channel_cache_price=getattr(key, "cache_read_price_per_1k", None),
+                    model=model,
+                )
+                self.users.settle(identity.user_id, pre, cost)
+            else:
+                # 流中断：上游已按整段输入计费，按预扣结清（与普通路径一致）
+                self.users.settle(identity.user_id, pre, pre)
+                cost = pre
+        self._record(identity, ok, tokens_in, tokens_out)
+        up_cost = key.upstream_cost(tokens_in, tokens_out, ts=started,
+                                    cache_read=cache_read, model=model)
+        up_yuan = money.fmt9(key.upstream_cost_yuan(
+            tokens_in, tokens_out, ts=started, cache_read=cache_read, model=model))
+        self._log_request(
+            started=started, dialect=dialect, model=model, identity=identity,
+            ok=ok, stream=streaming, status=200,
+            tokens_in=tokens_in, tokens_out=tokens_out, cache_read=cache_read,
+            cost=cost, upstream_cost=up_cost, channel=key.label,
+            upstream_cost_yuan_str=up_yuan,
+            reason="" if ok else "stream interrupted",
+        )
 
     def _peer_relay(self, key: Any, path: str, streaming: bool, dialect: str,
                     identity: Any, started: float, model: str,
@@ -2959,7 +3326,11 @@ class RelayHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         code = str(body.get("code") or "").strip()
-        device_name = str(body.get("name") or "").strip()
+        try:
+            device_name = clean_token_name(body.get("name"), allow_empty=True)
+        except TokenError as exc:
+            self._error(400, str(exc), "invalid_request_error")
+            return
         client_id = str(body.get("client") or "app").strip().lower()
         try:
             clients_module.get(client_id)
@@ -3062,7 +3433,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         # 设备名**不要**在这里默认成插件 id：那样会盖住 toip._grant 的
         # 「沿用旧令牌名」回退，导致同一台设备用动态口令重接后被改名
         # （tokens.json 与日志的 token 列跟着变，历史对不上）。
-        name = str(body.get("name") or body.get("device") or "").strip()
+        try:
+            name = clean_token_name(
+                body.get("name") or body.get("device"), allow_empty=True)
+        except TokenError as exc:
+            self._error(400, str(exc), "invalid_request_error")
+            return
         client_id = str(body.get("client") or "dsh").strip().lower()
 
         from .toip import ToipError
@@ -3409,6 +3785,103 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._body_read = 0
         return request_id
 
+    # -- 管理面并入（/_admin 前缀）----------------------------------------
+    # admin.py 的路由方法以 mixin 复用，但它的会话表格式（dict: exp/role/user）
+    # 与网关用户面板（tuple: user_id, exp）不同，不能共用 self.server.sessions。
+    # 这里把 admin 的 4 个会话方法重定向到独立的 admin_sessions，其余 server
+    # 属性由 RelayServer 在构造时补齐。
+    def _try_admin(self, method: str) -> bool:
+        """命中 /_admin 前缀就把请求交给 AdminHandler 的路由，返回 True 表示已处理。"""
+        raw_path = urlsplit(self.path).path
+        if not (raw_path == ADMIN_MOUNT or raw_path.startswith(ADMIN_MOUNT + "/")):
+            return False
+        if not getattr(self.server, "admin_enabled", False):
+            self._error(404, "管理面未启用（启动时加 --admin 或 --admin-token）",
+                        "not_found_error")
+            return True
+        # 临时剥掉挂载前缀，让 admin 的路由表（/api/state、/login …）原样匹配。
+        original = self.path
+        stripped = raw_path[len(ADMIN_MOUNT):] or "/"
+        query = urlsplit(self.path).query
+        self.path = stripped + (("?" + query) if query else "")
+        self._in_admin = True
+        try:
+            # 显式调用 AdminHandler 的 do_*：本类的 do_GET/POST 是入口，
+            # AdminHandler.do_* 才是 admin 路由表。四种方法按需分派。
+            if method == "GET":
+                _AdminHandler.do_GET(self)
+            elif method == "POST":
+                _AdminHandler.do_POST(self)
+            elif method == "PUT":
+                _AdminHandler.do_PUT(self)
+            elif method == "DELETE":
+                _AdminHandler.do_DELETE(self)
+        finally:
+            self.path = original
+            self._in_admin = False
+        return True
+
+    def _session_principal(self) -> dict[str, str] | None:
+        from .admin import _expired, SESSION_COOKIE as ADMIN_COOKIE
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name != ADMIN_COOKIE or not value:
+                continue
+            sessions = self.server.admin_sessions
+            entry = sessions.get(value)
+            if entry is None or _expired(entry, time.time()):
+                return None
+            if isinstance(entry, dict):
+                return {"role": str(entry.get("role") or "owner"),
+                        "user": str(entry.get("user") or ""),
+                        "scopes": list(entry.get("scopes") or [])}
+            return {"role": "owner", "user": "", "scopes": []}
+        return None
+
+    def _session_valid(self) -> bool:
+        from .admin import _expired, SESSION_COOKIE as ADMIN_COOKIE
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name != ADMIN_COOKIE or not value:
+                continue
+            sessions = self.server.admin_sessions
+            entry = sessions.get(value)
+            if entry is None:
+                return False
+            if _expired(entry, time.time()):
+                with self.server.admin_session_lock:
+                    sessions.pop(value, None)
+                return False
+            return True
+        return False
+
+    def _start_session(self, role: str = "owner", username: str = "",
+                       scopes: list[str] | None = None) -> str:
+        from .admin import _expired, SESSION_COOKIE as ADMIN_COOKIE, SESSION_TTL as ADMIN_TTL
+        sid = secrets.token_urlsafe(24)
+        with self.server.admin_session_lock:
+            sessions = self.server.admin_sessions
+            now = time.time()
+            for key in [k for k, v in sessions.items() if _expired(v, now)]:
+                sessions.pop(key, None)
+            sessions[sid] = {"exp": now + ADMIN_TTL, "role": role,
+                             "user": username, "scopes": scopes}
+        return sid
+
+    def _end_session(self) -> None:
+        from .admin import SESSION_COOKIE as ADMIN_COOKIE
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == ADMIN_COOKIE and value:
+                with self.server.admin_session_lock:
+                    self.server.admin_sessions.pop(value, None)
+
+    @property
+    def token(self) -> str | None:
+        """admin 的 token（与网关 api_key 分开，可独立设）。"""
+        return getattr(self.server, "admin_token", None)
+
+
     def _read_body_bytes(self, length: int) -> bytes:
         """读请求体，并记账已读字节——回错误响应时要知道还剩多少没读。"""
         if length <= 0:
@@ -3436,6 +3909,8 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self._begin_request()
+        if self._try_admin("GET"):
+            return
         # 注意别对根路径做 rstrip("/")："/" 会被剥成空串，导致根路径判断失效
         path = self.path.split("?")[0]
         if path != "/":
@@ -3721,6 +4196,8 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self._begin_request()
+        if self._try_admin("POST"):
+            return
         try:
             self._post()
         except Exception as exc:  # noqa: BLE001
@@ -3734,6 +4211,19 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._error(500, f"中转站内部错误：{type(exc).__name__}: {exc}", "api_error", dialect)
             except OSError:
                 pass
+
+
+    def do_PUT(self) -> None:  # noqa: N802
+        # 网关本身无 PUT 业务；只服务 /_admin 前缀的写操作，其余一律 404。
+        self._begin_request()
+        if not self._try_admin("PUT"):
+            self._error(404, "未知路径", "not_found_error")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        # 同上：只服务 /_admin 前缀的写操作。
+        self._begin_request()
+        if not self._try_admin("DELETE"):
+            self._error(404, "未知路径", "not_found_error")
 
     def _tts_ws(self) -> None:
         """TTS 的 WebSocket 流式转发（可选依赖）。
@@ -3857,6 +4347,17 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
 
         sock = self.connection
+        # 服务端计时：只留最近 200 条，用来区分"服务端没发"与"客户端连不上"。
+        timings = getattr(self.server, "ws_timings", None)
+        if timings is None:
+            timings = []
+            try:
+                self.server.ws_timings = timings  # type: ignore[attr-defined]
+            except AttributeError:
+                timings = []
+        entry = {"entered": __import__("time").perf_counter()}
+        if len(timings) < 200:
+            timings.append(entry)
         try:
             sock.sendall((
                 "HTTP/1.1 101 Switching Protocols\r\n"
@@ -3873,7 +4374,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             import json as _json
             conn.send_text(_json.dumps(event, ensure_ascii=False))
 
+        entry["sent_101"] = __import__("time").perf_counter()
         push({"type": "hello", "token": name, "remaining": remaining, "quota": quota})
+        entry["hello_done"] = __import__("time").perf_counter()
         sub = alerts_module.Subscriber(token_name=name, send=push,
                                        user_id=getattr(identity, "user_id", "") or "")
         alerts_module.HUB.subscribe(sub)
@@ -3906,7 +4409,12 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "本站未启用 TOIP"})
             return
         body = self._read_json() or {}
-        name = str(body.get("name") or f"{user.username} 的客户端").strip()
+        try:
+            name = clean_token_name(
+                body.get("name") or f"{user.username} 的客户端")
+        except TokenError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
         try:
             ttl = max(0.0, float(body.get("ttl") or 0))
         except (TypeError, ValueError):
@@ -3929,6 +4437,14 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         只改密码不踢会话等于没改：旧设备上的 cookie 还能用 TTL 那么久。
         """
+        if getattr(user, "extern_source", ""):
+            # 影子账号的密码在源那边：本地改只会改出一份永远验不过的哈希
+            self._send_json(
+                400,
+                {"ok": False,
+                 "error": "该账号由外部用户库管理，请到原系统修改密码"},
+            )
+            return
         body = self._read_json() or {}
         old = str(body.get("old_password") or "")
         new = str(body.get("new_password") or "")
@@ -3947,6 +4463,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         audit_module.record(
             "panel.password", path=paths.audit_path(),
             username=user.username, revoked_sessions=dropped,
+            ip=self._client_ip(),
         )
         self._send_json(200, {"ok": True, "revoked_sessions": dropped})
 
@@ -4008,7 +4525,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         warm = {m: _warm(m) for m in models}
 
-        names = {t.name for t in self._own_tokens(user)}
+        names = {token_label(t) for t in self._own_tokens(user)}
         cutoff = time.time() - days * 86400
         try:
             rows = reqlog.tail(Path(self.request_log), limit=4000) if self.request_log else []  # type: ignore[attr-defined]
@@ -4206,7 +4723,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         status_filter = str((query.get("status") or [""])[0])   # ok | fail | ""
         want_csv = (query.get("format") or [""])[0] == "csv"
 
-        names = {t.name for t in self._own_tokens(user)}
+        names = {token_label(t) for t in self._own_tokens(user)}
         if not names:
             self._send_json(200, {"ok": True, "entries": [], "total": 0, "models": []})
             return
@@ -4584,9 +5101,10 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _user_token_create(self, user: Any) -> None:
         body = self._read_json() or {}
-        name = str(body.get("name") or "").strip()
-        if not name:
-            self._send_json(400, {"ok": False, "error": "请填写密钥名称"})
+        try:
+            name = clean_token_name(body.get("name"))
+        except TokenError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
             return
         if len(self._own_tokens(user)) >= self.USER_TOKEN_LIMIT:
             self._send_json(
@@ -4617,7 +5135,13 @@ class RelayHandler(BaseHTTPRequestHandler):
             ip_allowlist=tuple(ips),
             note=f"panel:{user.username}",
         )
-        self.tokens.mutate(lambda pool: pool.add(record))
+        try:
+            self.tokens.mutate(lambda pool: pool.add(record))
+        except TokenError as exc:
+            # 重名等池级约束违规 → 400 友好提示，别让兜底 500 记满屏
+            # （真实案例：用户重复提交同名令牌，reqlog 里躺了一排 500）
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
         audit_module.record(
             "panel.token.add",
             path=paths.audit_path(),
@@ -4625,6 +5149,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             name=name,
             token_hint=_token_hint(secret),
             quota_tokens=quota,
+            ip=self._client_ip(),
         )
         # 明文只此一次；列表永远只有尾 4 位
         self._send_json(200, {"ok": True, "token": secret, "tokens": [self._token_view(t) for t in self._own_tokens(user)]})
@@ -4698,6 +5223,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         audit_module.record(
             "panel.token.delete", path=paths.audit_path(),
             username=user.username, token_hint=hint,
+            ip=self._client_ip(),
         )
         self._send_json(200, {"ok": True, "tokens": [self._token_view(t) for t in self._own_tokens(user)]})
 
@@ -5492,6 +6018,16 @@ class RelayHandler(BaseHTTPRequestHandler):
     ) -> None:
         router = self.test_router if is_test else self.router
 
+        _pick_native = getattr(self.router, "responses_native_key", None)
+        if dialect == "responses" and model and _pick_native:
+            native_key = _pick_native(
+                model, group=(getattr(identity, "channel_group", "") or None))
+            if native_key is not None:
+                # 直连：报文原样转发，绕开 IR——这是音频/视频/持久模式唯一
+                # 能活着到上游的路径（进了 IR 就没这些字段的容身之处）。
+                self._relay_responses_native(
+                    native_key, streaming, identity, started, model, dialect)
+                return
         if dialect == "responses":
             # Responses 请求先翻译成 OpenAI chat 形态，再统一归一化为 Anthropic IR。
             body = responses_to_chat(body)
@@ -5631,12 +6167,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                         self.users.settle(identity.user_id, pre, pre)
                         cost = pre
             up_cost = (
-                outcome.key.upstream_cost(tokens_in, tokens_out, ts=started, cache_read=cache_read)
+                outcome.key.upstream_cost(tokens_in, tokens_out, ts=started,
+                                      cache_read=cache_read, model=model)
                 if getattr(outcome, "key", None) else 0
             )
             up_yuan = money.fmt9(
                 outcome.key.upstream_cost_yuan(tokens_in, tokens_out, ts=started,
-                                               cache_read=cache_read)
+                                           cache_read=cache_read, model=model)
             ) if getattr(outcome, "key", None) else ""
             self._record(identity, ok, tokens_in, tokens_out)
             tool_search, tool_fetch, tool_image = getattr(usage, "tool_usage", (0, 0, 0))
@@ -5678,12 +6215,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         # 记账赶在写响应之前：响应字节一出去，客户端就可能立刻断开，
         # 账还没落盘就被读到旧值（测试里表现为偶发丢一次）。
         up_cost = (
-            outcome.key.upstream_cost(tokens_in, tokens_out, ts=started, cache_read=cache_read)
+            outcome.key.upstream_cost(tokens_in, tokens_out, ts=started,
+                                      cache_read=cache_read, model=model)
             if getattr(outcome, "key", None) else 0
         )
         up_yuan = money.fmt9(
             outcome.key.upstream_cost_yuan(tokens_in, tokens_out, ts=started,
-                                           cache_read=cache_read)
+                                           cache_read=cache_read, model=model)
         ) if getattr(outcome, "key", None) else ""
         self._record(identity, True, tokens_in, tokens_out)
         if cache_key:
@@ -5949,6 +6487,20 @@ class RelayServer(ThreadingHTTPServer):
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         super().server_bind()
 
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """每条被接受的连接都要自己设 TCP_NODELAY。
+
+        在监听 socket 上设这个选项**不会被子连接继承**（Windows 上明确不继承，
+        Linux 上只继承部分选项）。以前只在 server_bind 里设过，于是：
+        小响应（WS 握手 101、SSE 首帧、JSON 小包）会等 Nagle + 延迟 ACK，
+        实测握手多出约 20ms。这里补在连接入口，一次 setsockopt 的成本可忽略。
+        """
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        super().process_request(request, client_address)
+
     def handle_error(self, request: Any, client_address: tuple[str, int]) -> None:
         """客户端半途掐连接（探活/负载器常见）只值得一行日志，不值得整段堆栈刷屏。"""
         exc = sys.exc_info()[1]
@@ -5971,6 +6523,7 @@ class RelayServer(ThreadingHTTPServer):
         request_log: Any = None,
         users: UserStore | None = None,
         redeem: RedeemStore | None = None,
+        extern: Any = None,
         loop_limit: int = 3,
         loop_guard: str | None = None,
         ip_rpm: int = 600,
@@ -6041,6 +6594,10 @@ class RelayServer(ThreadingHTTPServer):
         # users.json 不存在时是「未开放注册的空池」，面板功能自然降级。
         self.users = users if users is not None else UserStore(paths.users_path())
         self.redeem = redeem if redeem is not None else RedeemStore(paths.redeem_codes_path())
+        # 外部用户库（对方暴露 HTTP API，我们只出站校验）。空配置 = 完全不参与登录。
+        self.extern = extern if extern is not None else extern_module.ExternalDirectory(
+            paths.extern_users_path()
+        )
         # 登录会话（内存态）：sid -> (user_id, expires)。重启全员下线，对面板是特性。
         self.sessions: dict[str, tuple[str, float]] = {}
         self.session_lock = threading.Lock()
@@ -6050,7 +6607,59 @@ class RelayServer(ThreadingHTTPServer):
         self.toip = toip
         # 插件日志根（pluginlogs/ 的父目录）。None = 用默认数据根；
         # 测试传 tmp_path 让插件日志不落进真实数据根。
-        self.plugin_log_home = plugin_log_home
+        # 管理面 _plugins_state 直接把 plugin_log_home 传给 pluginlogs.root()，
+        # 不接受 None；网关侧用 getattr+fallback 所以补成默认 home 不影响它。
+        self.plugin_log_home = plugin_log_home or paths.relayhub_home()
+
+        # -- 管理面并入（/_admin）------------------------------------------
+        # 独立 8801 admin 进程在沙箱里起不来（只给一个端口），把它的路由以 mixin
+        # 挂到同端口。这里补齐 AdminHandler 方法要读的 server 属性；会话表独立，
+        # 绝不复用用户面板的 self.sessions（格式不同，会互相污染）。
+        self.admin_enabled = False       # 由 serve --admin-token/--admin 打开
+        self.admin_token: str | None = None
+        self.admin_totp_secret = ""
+        # 下面这些用 admin 期望的原名（网关侧无同名属性，不冲突）。
+        self.pool_path = paths.pool_path()
+        self.audit_path = paths.audit_path()
+        self.tokens_path = paths.tokens_path()
+        self.requests_log_path = paths.requests_log_path()
+        self.users_path = paths.users_path()
+        self.extern_path = paths.extern_users_path()
+        self.redeem_store = RedeemStore(paths.redeem_codes_path())
+        self.user_lock = threading.Lock()
+        self.security_cache: dict[str, Any] = {}
+        self.started_at = time.time()
+        self.toip_station_path = paths.toip_station_path()
+        self.toip_tickets_path = paths.toip_tickets_path()
+        # 会话表独立：admin 用 {exp,role,user}，网关用户面板用 (uid,exp)，分开存。
+        self.admin_sessions: dict[str, Any] = {}
+        self.admin_session_lock = threading.Lock()
+
+    def _token_ok(self, supplied: str) -> bool:
+        """管理面 token 静态比对（含可选 TOTP `token:6位码`）。"""
+        from . import totpauth as totpauth_module
+        tok = self.admin_token or ""
+        if not self.admin_totp_secret:
+            return hmac.compare_digest(supplied, tok) if tok else False
+        base, _, code = supplied.partition(":")
+        if not code or not hmac.compare_digest(base, tok):
+            return False
+        try:
+            import base64 as _b64
+            from .toip import totp_at
+            secret = _b64.b32decode(self.admin_totp_secret, casefold=True)
+        except Exception:
+            return False
+        now = time.time()
+        for drift in range(-1, 2):
+            if hmac.compare_digest(totp_at(secret, at=now + drift * 30), code):
+                return True
+        return bool(totpauth_module.Store(paths.recovery_path()).consume(code))
+
+    def _recovery(self) -> Any:
+        from . import totpauth as totpauth_module
+        return totpauth_module.Store(paths.recovery_path())
+
 
     def e2e_identity(self) -> e2e_module.E2eIdentity:
         """站点 X25519 静态身份：首次用到才生成/读盘（secretbox 加密）。"""

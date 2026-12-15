@@ -19,6 +19,7 @@ import json
 import math
 
 from . import timerules as timerules_module
+import re
 import secrets
 import threading
 import time
@@ -114,9 +115,9 @@ class User:
     # web = 可登面板；api = 只走程序调用（面板能力被 can() 挡掉）
     channel: str = "web"
     enabled: bool = True
-    # 剩余额度（点）。0 = 用尽；-1 = 不限量（管理员自己）
-    quota: int = 0
-    used: int = 0
+    # 剩余额度（点=元，支持小数精确计费）。0 = 用尽；-1 = 不限量（管理员自己）
+    quota: float = 0.0
+    used: float = 0.0
     group: str = "default"
     # 联系与找回用；不做邮箱验证（自建站没有可信 SMTP 就不假装能验证）。
     email: str = ""
@@ -124,6 +125,10 @@ class User:
     # 管理面逐项授权（仅 role=admin 用）；owner 恒为全量
     scopes: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    # 外部用户库来源（空 = 本地账号）。影子账号的 password_hash 留空，
+    # 本地密码永远验不过——登录必然走外部库，源那边改密码立即生效。
+    extern_source: str = ""
+    extern_uid: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -138,13 +143,15 @@ class User:
             role=normalize_role(raw.get("role")),
             channel=normalize_channel(raw.get("channel")),
             enabled=bool(raw.get("enabled", True)),
-            quota=int(raw.get("quota", 0) or 0),
+            quota=float(raw.get("quota", 0) or 0),
             scopes=[str(s) for s in (raw.get("scopes") or [])],
-            used=int(raw.get("used", 0) or 0),
+            used=float(raw.get("used", 0) or 0),
             group=str(raw.get("group") or "default"),
             email=str(raw.get("email") or ""),
             note=str(raw.get("note", "")),
             created_at=float(raw.get("created_at", 0.0) or 0.0),
+            extern_source=str(raw.get("extern_source") or ""),
+            extern_uid=str(raw.get("extern_uid") or ""),
         )
 
 
@@ -177,7 +184,7 @@ class UserPool:
         users: list[User] | None = None,
         *,
         allow_register: bool = False,
-        default_quota: int = 1000,
+        default_quota: float = 1000.0,
         price_in_per_1k: float = 2.0,
         price_out_per_1k: float = 6.0,
         groups: dict[str, float] | None = None,
@@ -189,10 +196,11 @@ class UserPool:
         cache_write_price_per_1k: float | None = None,
         time_rules: list | None = None,
         peak_multiplier: float = 1.0,
+        model_prices: dict[str, dict[str, float]] | None = None,
     ) -> None:
         self.users: list[User] = list(users or [])
         self.allow_register = bool(allow_register)
-        self.default_quota = int(default_quota)
+        self.default_quota = float(default_quota)
         self.price_in_per_1k = float(price_in_per_1k)
         self.price_out_per_1k = float(price_out_per_1k)
         self.groups: dict[str, float] = dict(groups or {"default": 1.0})
@@ -217,6 +225,34 @@ class UserPool:
             int(h) for h in (peak_hours or []) if 0 <= int(h) <= 23
         }
         self.peak_multiplier = float(peak_multiplier)
+        # 按模型分别定价：{model: {"in": 元/千token, "out": 元/千token,
+        #                          "cache_in": 可选缓存读单价}}。
+        # 未命中的模型回退站点级 price_in/out_per_1k，保持向后兼容。
+        self.model_prices = self._clean_model_prices(model_prices)
+
+    @staticmethod
+    def _clean_model_prices(raw: dict | None) -> dict[str, dict[str, float]]:
+        """清洗 model_prices：只保留正数单价，剔除空模型名/非数字。"""
+        out: dict[str, dict[str, float]] = {}
+        if not isinstance(raw, dict):
+            return out
+        for name, spec in raw.items():
+            model = str(name or "").strip()
+            if not model or not isinstance(spec, dict):
+                continue
+            entry: dict[str, float] = {}
+            for key in ("in", "out", "cache_in"):
+                if spec.get(key) is None:
+                    continue
+                try:
+                    value = float(spec[key])
+                except (TypeError, ValueError):
+                    continue
+                if value >= 0:
+                    entry[key] = value
+            if "in" in entry or "out" in entry:
+                out[model] = entry
+        return out
 
     @classmethod
     def load(cls, path: Path) -> "UserPool":
@@ -227,7 +263,7 @@ class UserPool:
         return cls(
             [User.from_dict(item) for item in raw.get("users", [])],
             allow_register=bool(raw.get("allow_register", False)),
-            default_quota=int(raw.get("default_quota", 1000) or 0),
+            default_quota=float(raw.get("default_quota", 1000) or 0),
             price_in_per_1k=float(raw.get("price_in_per_1k", 2.0) or 0.0),
             price_out_per_1k=float(raw.get("price_out_per_1k", 6.0) or 0.0),
             groups={str(k): float(v) for k, v in (raw.get("groups") or {"default": 1.0}).items()},
@@ -239,6 +275,7 @@ class UserPool:
             cache_write_price_per_1k=raw.get("cache_write_price_per_1k"),
             time_rules=raw.get("time_rules") or [],
             peak_multiplier=float(raw.get("peak_multiplier", 1.0) or 1.0),
+            model_prices=raw.get("model_prices"),
         )
 
     def save(self, path: Path) -> None:
@@ -253,6 +290,7 @@ class UserPool:
             "groups": self.groups,
             "peak_hours": sorted(self.peak_hours),
             "peak_multiplier": self.peak_multiplier,
+            "model_prices": self.model_prices,
             "users": [u.to_dict() for u in self.users],
         }
         write_json_atomic(path, payload)
@@ -265,9 +303,21 @@ class UserPool:
     def find_by_name(self, username: str) -> User | None:
         return next((u for u in self.users if u.username == username), None)
 
+    def find_extern(self, source_id: str, extern_uid: str) -> User | None:
+        """by (源, 外部 ID) 找影子账号——外部库改名/改邮箱也不会重复建号。"""
+        if not source_id or not extern_uid:
+            return None
+        return next(
+            (
+                u
+                for u in self.users
+                if u.extern_source == source_id and u.extern_uid == extern_uid
+            ),
+            None,
+        )
+
     def multiplier_for(self, user: User) -> float:
         return self.groups.get(user.group, 1.0)
-
     def time_multiplier(self, ts: float | None = None) -> float:
         """分时倍率：峰时（local hour ∈ peak_hours）返回 peak_multiplier，谷时恒 1.0。"""
         # 规则表优先；没有规则才回落到旧的「峰时小时集合」
@@ -298,21 +348,31 @@ class UserPool:
         channel_cache_price: float | None = None,
         cache_write: int = 0,
         channel_cache_write_price: float | None = None,
-    ) -> int:
-        """按 tokens 折点 × 分组倍率 × 分时倍率，向上取整。额度 -1 不参与计费。
+        model: str | None = None,
+    ) -> float:
+        """按 tokens 折点 × 分组倍率 × 分时倍率，保留小数精确计费。额度 -1 不参与计费。
 
         `cache_read` 是命中上游缓存的输入 token：这部分按 `cache_read_ratio`
         计价——上游本来就收得少，不折价等于对用户多收钱。
+
+        `model` 命中 model_prices 时按该模型单价计费；未命中或未提供则回退
+        站点级单价，保持向后兼容。
         """
         if user.quota < 0:
             return 0
+        # 模型级单价（命中即用，否则站点级）
+        spec = self.model_prices.get(str(model or "").strip()) if model else None
+        price_in = float(spec.get("in", self.price_in_per_1k)) if spec else self.price_in_per_1k
+        price_out = float(spec.get("out", self.price_out_per_1k)) if spec else self.price_out_per_1k
         # 渠道自带折价比例时优先用它：OpenAI 系渠道是 0.5，不是 0.1
         ratio = self.cache_read_ratio if channel_ratio is None else min(
             1.0, max(0.0, float(channel_ratio))
         )
         cached = max(0, min(int(cache_read or 0), tokens_in))
-        # 绝对价优先：渠道 > 站点 > 比例折算
+        # 缓存读绝对价优先级：渠道 > 模型 cache_in > 站点 > 比例折算
         cache_price = channel_cache_price
+        if cache_price is None and spec and "cache_in" in spec:
+            cache_price = float(spec["cache_in"])
         if cache_price is None:
             cache_price = self.cache_read_price_per_1k
         write_price = channel_cache_write_price
@@ -320,17 +380,20 @@ class UserPool:
             write_price = self.cache_write_price_per_1k
         fresh_in = tokens_in - cached
         base = (
-            fresh_in / 1000.0 * self.price_in_per_1k
+            fresh_in / 1000.0 * price_in
             + (cached / 1000.0 * cache_price if cache_price is not None
-               else cached / 1000.0 * self.price_in_per_1k * ratio)
+               else cached / 1000.0 * price_in * ratio)
             + (max(0, int(cache_write or 0)) / 1000.0 * write_price
                if write_price is not None else 0.0)
-            + tokens_out / 1000.0 * self.price_out_per_1k
+            + tokens_out / 1000.0 * price_out
             + self.per_call
         )
         if base <= 0:
-            return 0
-        return max(1, math.ceil(base * self.multiplier_for(user) * self.time_multiplier(ts)))
+            return 0.0
+        # 小数精确计费：1 点 = 1 元，不再向上取整成整数。
+        # 保留 8 位小数避免浮点尾差，极小正值兜底防止 0 成本薅羊毛。
+        value = base * self.multiplier_for(user) * self.time_multiplier(ts)
+        return round(max(value, 0.00000001), 8)
 
     def set_password(self, user_id: str, new_password: str) -> None:
         """改密码（调用方负责持锁与落盘）。与注册同一套强度门槛。"""
@@ -386,7 +449,7 @@ class UserPool:
             return None
         return user
 
-    def deduct(self, user_id: str, cost: int) -> bool:
+    def deduct(self, user_id: str, cost: float) -> bool:
         """直接扣减。额度 -1 = 不限量恒通过；余额不足返回 False（不透支）。"""
         user = self.get(user_id)
         if user is None:
@@ -400,7 +463,7 @@ class UserPool:
         user.used += cost
         return True
 
-    def pre_consume(self, user_id: str, estimated: int) -> bool:
+    def pre_consume(self, user_id: str, estimated: float) -> bool:
         """预扣（对标 new-api 的 input pre-consume）：relay 前先冻结节Estimated 点。
 
         防「发大 prompt 中途断开白嫖上游」——成功后由 settle 多退少补，
@@ -417,7 +480,7 @@ class UserPool:
         user.used += estimated
         return True
 
-    def settle(self, user_id: str, pre: int, actual: int) -> None:
+    def settle(self, user_id: str, pre: float, actual: float) -> None:
         """结算：把预扣的 pre 调整为实际 actual（多退少补）。用户不存在则静默跳过。"""
         user = self.get(user_id)
         if user is None:
@@ -430,6 +493,73 @@ class UserPool:
             # 不限额度账号：预扣阶段直接 return True，used 没被加过，
             # 所以这里不能套 delta（会把 used 冲成 0），只能按实际累加。
             user.used += max(0, actual)
+
+
+def clean_local_username(raw: str) -> str:
+    """外部名字 → 合法本地用户名（3-32 字符，空白/控制字符换成连字符）。
+
+    外部库的名字可能是邮箱、带空格、带 emoji——本地用户名只约束长度，
+    但仍要挡掉控制字符（会破坏审计与面板排版）。
+    """
+    text = re.sub(r"[\s\x00-\x1f\x7f]+", "-", str(raw or "").strip()).strip("-")
+    text = text[:32]
+    if len(text) < 3:
+        text = ("ext-" + text)[:32]
+    return text or "ext-user"
+
+
+def ensure_extern_user(
+    pool: UserPool,
+    *,
+    source_id: str,
+    source_label: str,
+    extern_uid: str,
+    name: str = "",
+    group: str = "",
+    quota: float | None = None,
+    enabled: bool | None = None,
+) -> tuple[User, bool]:
+    """外部身份 → 本地影子账号（按「源 + 外部 ID」对齐，改名不重复建号）。
+
+    返回 (user, 是否新建)。**密码哈希留空**：本地永远验不过，登录必然回到
+    外部库——源那边改密码/停用立即生效，不需要再同步一遍。
+
+    enabled=None = 不动本地启用状态（登录路径用：站长手工停用的影子账号
+    不能被一次成功登录悄悄复活）；True/False 由 sync 明确指定。
+    """
+    user = pool.find_extern(source_id, extern_uid)
+    created = False
+    if user is None:
+        base = clean_local_username(name or extern_uid)
+        username = base
+        if pool.find_by_name(username) is not None:
+            username = f"{base}-{source_id}"[:32]
+        suffix = 1
+        while pool.find_by_name(username) is not None:
+            suffix += 1
+            username = f"{base}-{source_id}-{suffix}"[:32]
+        user = User(
+            user_id=str(uuid.uuid4()),
+            username=username,
+            password_hash="",
+            role="user",
+            quota=quota if quota is not None else pool.default_quota,
+            group=group or "default",
+            note=f"外部用户库：{source_label or source_id}",
+            extern_source=source_id,
+            extern_uid=extern_uid,
+        )
+        pool.users.append(user)
+        created = True
+    else:
+        if group:
+            user.group = group
+        if quota is not None:
+            # 约定：外部给的 quota = 剩余额度（点）；已用仍由本站记
+            user.quota = quota
+    if enabled is not None:
+        user.enabled = bool(enabled)
+    return user, created
 
 
 class UserStore:
@@ -465,6 +595,19 @@ class UserStore:
             change(self._pool)
             self._pool.save(self.path)
 
+    def apply(self, change) -> Any:
+        """同 mutate，但把 change 的返回值带出来。
+
+        外部用户库的影子账号要拿到「刚刚 upsert 的那个 User」才发会话，
+        分两步（mutate 完再 _current().find_by_name）会在两次调用之间被
+        另一个线程改写，多设备同时首次登录就可能建出两个影子账号。
+        """
+        with self._lock:
+            self._reload_locked()
+            result = change(self._pool)
+            self._pool.save(self.path)
+            return result
+
     def _reload_locked(self) -> None:
         """锁内的指纹检查+重载（_current 的锁不可重入，这里手动展开——
         与 TokenStore.add 的处理同源，否则 register/deduct 里调用 _current 会自锁死）。"""
@@ -486,7 +629,7 @@ class UserStore:
     def verify(self, username: str, password: str) -> User | None:
         return self._current().verify(username, password)
 
-    def deduct(self, user_id: str, cost: int) -> bool:
+    def deduct(self, user_id: str, cost: float) -> bool:
         if cost <= 0:
             return True
         with self._lock:
@@ -496,7 +639,7 @@ class UserStore:
                 self._pool.save(self.path)
             return ok
 
-    def pre_consume(self, user_id: str, estimated: int) -> bool:
+    def pre_consume(self, user_id: str, estimated: float) -> bool:
         """预扣（锁内检查+扣+落盘）。失败（余额不足）返回 False。"""
         if estimated <= 0:
             return True
@@ -507,7 +650,7 @@ class UserStore:
                 self._pool.save(self.path)
             return ok
 
-    def settle(self, user_id: str, pre: int, actual: int) -> None:
+    def settle(self, user_id: str, pre: float, actual: float) -> None:
         """结算（锁内多退少补+落盘）。"""
         with self._lock:
             self._reload_locked()
