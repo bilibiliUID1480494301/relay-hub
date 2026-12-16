@@ -4354,8 +4354,8 @@ function statusTag(k){
 function render(){
   if(!state){return;}
   var sn=state.site_name||'relay-hub';
-  document.title=sn+' · 控制台';
-  var h1=document.getElementById('site-h1');if(h1){h1.textContent=sn+' · 控制台';}
+  document.title=sn+RH_T(' · 控制台');
+  var h1=document.getElementById('site-h1');if(h1){h1.textContent=sn+RH_T(' · 控制台');}
   var si=document.getElementById('site-name');
   if(si&&document.activeElement!==si){si.value=sn;}
   document.getElementById('meta').textContent=state.pool_path;
@@ -5918,112 +5918,811 @@ gateTabs();
 </script>
 
 <script>
-/* Client-side EN/中文 toggle: swaps text nodes only; scripts/styles untouched. */
+/* 客户端 EN/中文切换：文本节点 + 属性 + 动态 DOM（MutationObserver）+ 原生弹窗。
+   语言存 localStorage('rh_lang')，也支持 ?lang=en|zh 直接指定。
+   DICT：中文(空白归一) -> 英文；PHRASES 长键优先短语替换处理拼接文案。 */
 (function(){
   var DICT = {
-    "接入":"Access","用户与计费":"Users & Billing","系统":"System",
-    "站点设置":"Site Settings","其他":"Other",
-    "中转站控制台":"Relay Station Console","自动刷新":"Auto refresh","刷新":"Refresh",
-    "客户端":"Clients","渠道":"Channels","下游令牌":"Tokens","接入策略":"Access Policy",
-    "用户":"Users","请求":"Requests","用量":"Usage","审计":"Audit",
-    "外部用户库":"External Directory","外部源":"External Source","影子账号":"Shadow Accounts",
-    "模式":"Mode","端点":"Endpoint","缓存":"Cache","超时":"Timeout",
-    "权威源":"Authoritative Source","测试":"Test","同步":"Sync","连通性测试":"Connectivity Test",
-    "接入客户端":"Connected Clients","添加渠道":"Add Channel","添加用户":"Add User",
-    "调度与熔断":"Scheduling & Circuit Breaker","调度策略":"Scheduling Policy",
-    "模型":"Model","模型映射":"Model Mapping","模型限制":"Model Whitelist",
-    "协议":"Protocol","上游协议":"Upstream Protocol","上游 Key":"Upstream Key",
-    "名称":"Name","备注":"Note","状态":"Status","版本":"Version","启用":"Enabled",
-    "禁用":"Disable","移除":"Remove","编辑":"Edit","删除":"Delete","保存":"Save",
-    "取消编辑":"Cancel","创建":"Create","生成":"Generate","生成数量":"Count",
-    "优先级":"Priority","权重":"Weight","分组":"Group","分组倍率":"Group Multiplier",
-    "作用域":"Scope","限额":"Quota","日配额":"Daily Quota","有效期(天)":"Expires (days)",
-    "发放":"Issue","发放下游令牌":"Issue Token","吊销":"Revoke","兑换码":"Redeem Codes",
-    "面额":"Face Value","每张面额":"Per-code Value","初始额度":"Initial Credit",
-    "发额度":"Grant Credit","注册送额度":"Signup Bonus","开放注册":"Open Registration",
-    "计费规则":"Billing Rules","保存规则":"Save Rules","输入 价/1k tokens":"Input ¥/1k tok",
-    "输出 价/1k tokens":"Output ¥/1k tok","分组筛选：":"Group filter:",
-    "全部":"All","全部分组":"All groups","全部模型":"All models","不限":"Unlimited",
-    "不限制":"Unlimited","可用":"Available","密码":"Password","用户名":"Username",
-    "管理员":"Admin","设备":"Device","设备 ID":"Device ID","设备名":"Device Name",
-    "设备策略":"Device Policy","设备（ID / 令牌名）":"Device (ID / Token name)",
-    "设备策略":"Device Policies","没有设备策略。":"No device policies.",
-    "没有 IP 策略。":"No IP policies.","拉黑":"Blacklist","已拉黑":"Blacklisted",
-    "已禁用":"Disabled","已禁用(鉴权失效)":"Disabled (auth failed)",
-    "优先队列":"Priority Queue","接入策略（拉黑 / 优先队列）":"Access Policy (Blacklist / Priority Queue)",
-    "复位熔断":"Reset Breaker","连续失败阈值":"Failure Threshold","窗口":"Window",
-    "探活":"Health Probe","来源":"Source","客户端用户":"Client User","客户端身份":"Client Identity",
-    "无客户端身份":"No client identity","直连 API":"Direct API",
-    "直连 API，无客户端身份":"Direct API, no client identity",
-    "用户 / 令牌":"User / Token","最近来源（客户端身份）":"Recent Sources",
-    "最近 IP":"Recent IPs","最近活跃":"Last Active","在线":"Online",
-    "事件":"Event","时间":"Time","动作":"Action","结果":"Result","详情":"Detail",
-    "耗时":"Latency","条数":"Rows","查询":"Query","按日":"By day","按模型":"By model",
-    "按渠道":"By channel","按令牌":"By token","按分组":"By group",
-    "请求明细":"Request Log","用量统计":"Usage Stats","操作审计":"Audit Log",
-    "今日请求":"Requests Today","令牌":"Token","有效":"Valid","类型":"Type",
-    "额度/已用":"Credit/Used","累计（失败）":"Total (failed)","流":"Stream",
-    "关闭":"Close","值":"Value","新令牌明文（只显示这一次）：":"New token plaintext (shown ONCE):",
-    "还没有令牌，用上面的表单发放。":"No tokens yet — issue one with the form above.",
-    "还没有渠道，用上面的表单加一个。":"No channels yet — add one with the form above.",
-    "还没有用户。":"No users yet.","还没有兑换码。":"No redeem codes yet.",
-    "还没有任何请求流量。":"No request traffic yet.",
-    "常用模型":"Common models","应用":"App","开放":"Open","归因":"Attribution",
-    "无动作":"None","连续失败":"Consecutive failures","模型窗口":"Model windows",
-    "站点":"Site","站点名称":"Site Name","保存名称":"Save Name",
-    "账单":"Billing","new-api 账单":"new-api Billing","站点地址":"Station URL",
-    "开始":"Start","结束":"End","查询余额":"Check Balance",
-    "单次请求成本":"Per-request Cost","查单次成本":"Look up cost",
-    "本站在线查询（billing 接口）":"This station's billing API",
-    "开放 billing 接口":"Enable billing API","项":"Item",
-    "总额度":"Total Credit","已用":"Used","剩余":"Remaining",
-    "插件":"Plugins","动态口令":"TOTP","外观":"Appearance",
-    "消息":"Messages","调用":"Calls","失败":"Failed","成功率":"Success rate",
-    "服务器":"Server","迁移":"Migrate","服务器状态":"Server Status","站点迁移":"Site Migration",
-    "进程与机器概况。内存细节需要服务端装 psutil，没有则显示「不可用」而不是 0。":
-      "Process and machine overview. Memory details need psutil on the server; without it we show \"unavailable\" rather than 0.",
-    "导出迁移包":"Export bundle","口令（含密钥时必填，≥8 位）":"Passphrase (required with secrets, ≥8 chars)",
-    "包含上游 Key":"Include upstream keys","预演导入":"Dry-run import","确认导入":"Confirm import",
-    "PID":"PID","平台":"Platform","运行时长":"Uptime","线程数":"Threads","负载(1m)":"Load (1m)",
-    "进程内存":"Process memory","系统内存":"System memory","数据盘":"Data disk",
-    "数据目录":"Data directory","号池 Key":"Pool keys","项":"Item",
-    "不可用（Windows 无 getloadavg）":"unavailable (no getloadavg on Windows)",
-    "不可用（未装 psutil）":"unavailable (psutil not installed)",
-    "导出中…":"Exporting…","预演中…":"Dry-running…","导入中…":"Importing…",
-    "先选一个迁移包":"Pick a bundle first","不是合法 JSON":"Not valid JSON",
-    "确认写入？同名用户与同哈希令牌会被跳过，现有账号不会被覆盖。":
-      "Write now? Same-name users and same-hash tokens are skipped; existing accounts are never overwritten.",
-    "导出用户、令牌（仅哈希）与站点设置。默认不含上游 Key；要带密钥必须填口令，导出的是加密块。导入默认只预演，确认后再写入。":
-      "Exports users, token hashes and site settings. Upstream keys are excluded by default; including them requires a passphrase and yields an encrypted blob. Import dry-runs first.",
-    "显示在用户面板、落地页与管理面的标题上；留空恢复默认 relay-hub。":"Shown as the title on the user panel, landing page and admin console; leave blank to restore the default relay-hub."
+    "接入": "Access",
+    "用户与计费": "Users & Billing",
+    "系统": "System",
+    "站点设置": "Site Settings",
+    "其他": "Other",
+    "中转站控制台": "Relay Station Console",
+    "自动刷新": "Auto refresh",
+    "刷新": "Refresh",
+    "客户端": "Clients",
+    "渠道": "Channels",
+    "下游令牌": "Tokens",
+    "接入策略": "Access Policy",
+    "用户": "Users",
+    "请求": "Requests",
+    "用量": "Usage",
+    "审计": "Audit",
+    "外部用户库": "External Directory",
+    "外部源": "External Source",
+    "影子账号": "Shadow Accounts",
+    "模式": "Mode",
+    "端点": "Endpoint",
+    "缓存": "Cache",
+    "超时": "Timeout",
+    "权威源": "Authoritative Source",
+    "测试": "Test",
+    "同步": "Sync",
+    "连通性测试": "Connectivity Test",
+    "接入客户端": "Connected Clients",
+    "添加渠道": "Add Channel",
+    "添加用户": "Add User",
+    "调度与熔断": "Scheduling & Circuit Breaker",
+    "调度策略": "Scheduling Policy",
+    "模型": "Model",
+    "模型映射": "Model Mapping",
+    "模型限制": "Model Whitelist",
+    "协议": "Protocol",
+    "上游协议": "Upstream Protocol",
+    "上游 Key": "Upstream Key",
+    "名称": "Name",
+    "备注": "Note",
+    "状态": "Status",
+    "版本": "Version",
+    "启用": "Enabled",
+    "禁用": "Disable",
+    "移除": "Remove",
+    "编辑": "Edit",
+    "删除": "Delete",
+    "保存": "Save",
+    "取消编辑": "Cancel",
+    "创建": "Create",
+    "生成": "Generate",
+    "生成数量": "Count",
+    "优先级": "Priority",
+    "权重": "Weight",
+    "分组": "Group",
+    "分组倍率": "Group Multiplier",
+    "作用域": "Scope",
+    "限额": "Quota",
+    "日配额": "Daily Quota",
+    "有效期(天)": "Expires (days)",
+    "发放": "Issue",
+    "发放下游令牌": "Issue Token",
+    "吊销": "Revoke",
+    "兑换码": "Redeem Codes",
+    "面额": "Face Value",
+    "每张面额": "Per-code Value",
+    "初始额度": "Initial Credit",
+    "发额度": "Grant Credit",
+    "注册送额度": "Signup Bonus",
+    "开放注册": "Open Registration",
+    "计费规则": "Billing Rules",
+    "保存规则": "Save Rules",
+    "输入 价/1k tokens": "Input ¥/1k tok",
+    "输出 价/1k tokens": "Output ¥/1k tok",
+    "分组筛选：": "Group filter:",
+    "全部": "All",
+    "全部分组": "All groups",
+    "全部模型": "All models",
+    "不限": "Unlimited",
+    "不限制": "Unlimited",
+    "可用": "Available",
+    "密码": "Password",
+    "用户名": "Username",
+    "管理员": "Admin",
+    "设备": "Device",
+    "设备 ID": "Device ID",
+    "设备名": "Device Name",
+    "设备策略": "Device Policy",
+    "设备（ID / 令牌名）": "Device (ID / Token name)",
+    "设备策略": "Device Policies",
+    "没有设备策略。": "No device policies.",
+    "没有 IP 策略。": "No IP policies.",
+    "拉黑": "Blacklist",
+    "已拉黑": "Blacklisted",
+    "已禁用": "Disabled",
+    "已禁用(鉴权失效)": "Disabled (auth failed)",
+    "优先队列": "Priority Queue",
+    "接入策略（拉黑 / 优先队列）": "Access Policy (Blacklist / Priority Queue)",
+    "复位熔断": "Reset Breaker",
+    "连续失败阈值": "Failure Threshold",
+    "窗口": "Window",
+    "探活": "Health Probe",
+    "来源": "Source",
+    "客户端用户": "Client User",
+    "客户端身份": "Client Identity",
+    "无客户端身份": "No client identity",
+    "直连 API": "Direct API",
+    "直连 API，无客户端身份": "Direct API, no client identity",
+    "用户 / 令牌": "User / Token",
+    "最近来源（客户端身份）": "Recent Sources",
+    "最近 IP": "Recent IPs",
+    "最近活跃": "Last Active",
+    "在线": "Online",
+    "事件": "Event",
+    "时间": "Time",
+    "动作": "Action",
+    "结果": "Result",
+    "详情": "Detail",
+    "耗时": "Latency",
+    "条数": "Rows",
+    "查询": "Query",
+    "按日": "By day",
+    "按模型": "By model",
+    "按渠道": "By channel",
+    "按令牌": "By token",
+    "按分组": "By group",
+    "请求明细": "Request Log",
+    "用量统计": "Usage Stats",
+    "操作审计": "Audit Log",
+    "今日请求": "Requests Today",
+    "令牌": "Token",
+    "有效": "Valid",
+    "类型": "Type",
+    "额度/已用": "Credit/Used",
+    "累计（失败）": "Total (failed)",
+    "流": "Stream",
+    "关闭": "Close",
+    "值": "Value",
+    "新令牌明文（只显示这一次）：": "New token plaintext (shown ONCE):",
+    "还没有令牌，用上面的表单发放。": "No tokens yet — issue one with the form above.",
+    "还没有渠道，用上面的表单加一个。": "No channels yet — add one with the form above.",
+    "还没有用户。": "No users yet.",
+    "还没有兑换码。": "No redeem codes yet.",
+    "还没有任何请求流量。": "No request traffic yet.",
+    "常用模型": "Common models",
+    "应用": "App",
+    "开放": "Open",
+    "归因": "Attribution",
+    "无动作": "None",
+    "连续失败": "Consecutive failures",
+    "模型窗口": "Model windows",
+    "站点": "Site",
+    "站点名称": "Site Name",
+    "保存名称": "Save Name",
+    "账单": "Billing",
+    "new-api 账单": "new-api Billing",
+    "站点地址": "Station URL",
+    "开始": "Start",
+    "结束": "End",
+    "查询余额": "Check Balance",
+    "单次请求成本": "Per-request Cost",
+    "查单次成本": "Look up cost",
+    "本站在线查询（billing 接口）": "This station's billing API",
+    "开放 billing 接口": "Enable billing API",
+    "项": "Item",
+    "总额度": "Total Credit",
+    "已用": "Used",
+    "剩余": "Remaining",
+    "插件": "Plugins",
+    "动态口令": "TOTP",
+    "外观": "Appearance",
+    "消息": "Messages",
+    "调用": "Calls",
+    "失败": "Failed",
+    "成功率": "Success rate",
+    "服务器": "Server",
+    "迁移": "Migrate",
+    "服务器状态": "Server Status",
+    "站点迁移": "Site Migration",
+    "进程与机器概况。内存细节需要服务端装 psutil，没有则显示「不可用」而不是 0。": "Process and machine overview. Memory details need psutil on the server; without it we show \\\"unavailable\\\" rather than 0.",
+    "导出迁移包": "Export bundle",
+    "口令（含密钥时必填，≥8 位）": "Passphrase (required with secrets, ≥8 chars)",
+    "包含上游 Key": "Include upstream keys",
+    "预演导入": "Dry-run import",
+    "确认导入": "Confirm import",
+    "PID": "PID",
+    "平台": "Platform",
+    "运行时长": "Uptime",
+    "线程数": "Threads",
+    "负载(1m)": "Load (1m)",
+    "进程内存": "Process memory",
+    "系统内存": "System memory",
+    "数据盘": "Data disk",
+    "数据目录": "Data directory",
+    "号池 Key": "Pool keys",
+    "项": "Item",
+    "不可用（Windows 无 getloadavg）": "unavailable (no getloadavg on Windows)",
+    "不可用（未装 psutil）": "unavailable (psutil not installed)",
+    "导出中…": "Exporting…",
+    "预演中…": "Dry-running…",
+    "导入中…": "Importing…",
+    "先选一个迁移包": "Pick a bundle first",
+    "不是合法 JSON": "Not valid JSON",
+    "确认写入？同名用户与同哈希令牌会被跳过，现有账号不会被覆盖。": "Write now? Same-name users and same-hash tokens are skipped; existing accounts are never overwritten.",
+    "导出用户、令牌（仅哈希）与站点设置。默认不含上游 Key；要带密钥必须填口令，导出的是加密块。导入默认只预演，确认后再写入。": "Exports users, token hashes and site settings. Upstream keys are excluded by default; including them requires a passphrase and yields an encrypted blob. Import dry-runs first.",
+    "显示在用户面板、落地页与管理面的标题上；留空恢复默认 relay-hub。": "Shown as the title on the user panel, landing page and admin console; leave blank to restore the default relay-hub.",
+    " · 控制台": " · Console",
+    " 分": " m",
+    " 分钟内": " min",
+    " 条": " req",
+    " 点": " pts",
+    "/分": "/min",
+    "/天": "/day",
+    "0 = 未配价": "0 = no price set",
+    "0=不限": "0 = unlimited",
+    "0=永久": "0 = never expires",
+    "1.0（免费填 0）": "1.0 (0 for free)",
+    "1.2.3.4 或 设备ID/令牌名": "1.2.3.4 or device ID / token name",
+    "3-32 字符": "3-32 characters",
+    "9,10,..,21（空 = 不启用分时）": "9,10,..,21 (blank = time-of-day off)",
+    "App 客户端": "App Client",
+    "App 流量按「客户端身份+ 设备」聚合；没有身份头的按直连 API 令牌聚合。 在线 = 最近 2 分钟有请求。这里是所有接入方的总账，请求明细在「请求」页。": "App traffic is aggregated by client identity + device; requests without an identity header are aggregated by direct API token. Online = active within the last 2 minutes. This is the ledger for all connected clients; request details live in the Requests tab.",
+    "App 设备": "App Devices",
+    "Authorization（留空 = 不带）": "Authorization (blank = none)",
+    "Base URL 不能为空": "Base URL is required",
+    "GB 可用（已用": "GB free (used ",
+    "ID 字段": "ID Field",
+    "IP 策略": "IP Policies",
+    "TOIP 动态口令接入": "TOIP TOTP Access",
+    "VIP（队列优待）": "VIP (queue priority)",
+    "X-DSH-Plugin-Id 头调用过一次之后就会出现）": " X-DSH-Plugin-Id header has been used once)",
+    "__SITE__ · 控制台": "__SITE__ · Console",
+    "contain（完整显示）": "contain (fit)",
+    "cover（铺满裁切）": "cover (fill & crop)",
+    "default（如 class-2 / vip）": "default (e.g. class-2 / vip)",
+    "err 冷却秒": "err cooldown (s)",
+    "glm-5.2:1000000, qwen3-32b （留空 = 对全部模型开放）": "glm-5.2:1000000, qwen3-32b (blank = all models)",
+    "https://站点域名": "https://your-station-domain",
+    "hubrelay toip revoke <名称>": "hubrelay toip revoke <name>",
+    "hubrelay toip ticket --name &lt;设备&gt; --plugins dsh-relayhub-bridge": "hubrelay toip ticket --name <device> --plugins dsh-relayhub-bridge",
+    "ms，回文：": "ms, reply: ",
+    "normal（真实模型）": "normal (real models)",
+    "ok（留空 = 2xx 即通过）": "ok (blank = any 2xx passes)",
+    "otpauth URI（服务端未装 qr 扩展：": "otpauth URI (server lacks the qr extra: ",
+    "plan 冷却秒": "plan cooldown (s)",
+    "pluginlogs/<插件>/<日期>.jsonl": "pluginlogs/<plugin>/<date>.jsonl",
+    "request_id 取自上游响应头": "request_id comes from the upstream response header",
+    "requests.<日期>.jsonl": "requests.<date>.jsonl",
+    "soft 冷却秒": "soft cooldown (s)",
+    "sync（拉全量）": "sync (pull all)",
+    "test·合成": "test·synthetic",
+    "test（合成应答，公网性能测试）": "test (synthetic reply, public perf test)",
+    "tokens 输入": "tokens in",
+    "tokens 输出": "tokens out",
+    "true（留空 = 按真值判断）": "true (blank = truthiness)",
+    "user.quota（= 剩余额度）": "user.quota (= remaining credit)",
+    "users（sync 模式用）": "users (for sync mode)",
+    "validate（登录校验）": "validate (login check)",
+    "· 控制台": "· Console",
+    "· 无余额接口": "· no balance API",
+    "。吊销通行证并可一并收回会话令牌：": ". Revoking a pass also revokes its session tokens:",
+    "。清理用": ". Clean up with",
+    "「": "'",
+    "」": "'",
+    "」失败：": "' failed: ",
+    "」正常，": "' OK, ",
+    "」？": "'?",
+    "」？影子账号会保留（只是不再走它登录）": "'? Shadow accounts are kept (they can no longer log in via it)",
+    "」？该设备会立刻 401。": "'? That device will immediately get 401.",
+    "上游 Key 只写不读：页面永远只显示尾 4 位，明文不会回到浏览器。 优先级越大越优先（高优先级全灭才落到低优先级）；映射让客户端只用干净模型名。": "Upstream keys are write-only: the page only ever shows the last 4 characters, and plaintext never returns to the browser. Higher priority wins (lower priority is used only after higher ones are all down); mappings let clients use clean model names.",
+    "上游成本(点)": "Upstream cost (pts)",
+    "上游输入价/1k": "Upstream input /1k",
+    "上游输出价/1k": "Upstream output /1k",
+    "不做 SQL / 文件直连": "No direct SQL / file access",
+    "不加密（不推荐）": "None (not recommended)",
+    "不可用": "Unavailable",
+    "不落盘、不进日志": "never stored or logged",
+    "不过期": "Never expires",
+    "与": "and",
+    "严重": "Critical",
+    "个。外部用户首次登录（validate）或点「同步」（sync） 之后会出现在「用户」页，并标注来源；它们的本地密码永远是空的（改密码请到原系统）。": ". External users appear on the Users tab after first login (validate) or clicking Sync (sync), marked with their source; their local password is always empty (change passwords in the source system).",
+    "个模型 ·": " models ·",
+    "个模型（勾选后点「应用选中」）": " models (tick then click Apply selected)",
+    "为什么（可选）": "why (optional)",
+    "为该用户设置新密码（至少 8 位）：": "Set a new password for this user (at least 8 chars): ",
+    "仅记录": "Log only",
+    "从接口拉取": "From API",
+    "从未": "Never",
+    "令牌已发放（明文只显示这一次）": "Token issued (plaintext shown only once)",
+    "优先": "Priority",
+    "会话": "Sessions",
+    "余额": "Balance",
+    "保存中…": "Saving…",
+    "保存修改": "Save changes",
+    "保存外观": "Save Appearance",
+    "保存失败：": "Save failed: ",
+    "保存源": "Save Source",
+    "值不能为空": "Value is required",
+    "停用": "Disable",
+    "允许 http": "Allow http",
+    "允许插件": "Allowed plugins",
+    "允许注册的邮箱域名（一行一个，留空 = 不限；example.com 同时覆盖 a.example.com）": "Allowed email domains for signup (one per line, blank = any; example.com also covers a.example.com)",
+    "允许直连（危险）": "Allow direct passthrough (dangerous)",
+    "允许自查用量": "Allow usage self-check",
+    "元/百万": "yuan/M",
+    "先保存渠道，再拉取模型清单": "Save the channel first, then fetch models",
+    "先勾选服务商": "Select a provider first",
+    "先建一个源": "Create a source first",
+    "入": "in",
+    "全不选": "Select none",
+    "全站公告": "Site Announcement",
+    "全选": "Select all",
+    "全部作用域": "All scopes",
+    "全部渠道组": "All channel groups",
+    "全部状态": "All states",
+    "全部用户": "All users",
+    "公司统一账号": "Corporate SSO account",
+    "公告已保存": "Announcement saved",
+    "公网面板外观": "Public Panel Appearance",
+    "其中 App 流量": "of which App traffic",
+    "冷却": "Cooling",
+    "冷却[": "Cooling[",
+    "出": "out",
+    "出站头值": "Outbound header value",
+    "出站头名": "Outbound header name",
+    "分": "m",
+    "分时": "Time-of-day",
+    "分组=": "group=",
+    "分组倍率：": "Group multiplier: ",
+    "分组字段": "Group field",
+    "分钟内": " min",
+    "列表路径": "List path",
+    "创建失败：": "Create failed: ",
+    "创建站点身份，再": "Create the station identity, then",
+    "删除外部源「": "Delete external source '",
+    "删除渠道「": "Delete channel '",
+    "删除该用户？其 API Key 不再计费（余额不退）。": "Delete this user? Their API keys stop billing (balance is not refunded).",
+    "利润(点)": "Profit (pts)",
+    "到期时间（留空 = 长期有效）": "Expires at (blank = never)",
+    "加密": "Encryption",
+    "加载失败：": "Load failed: ",
+    "勾选服务商、填 Key（域名可覆盖预填值）；「测试选中」同时查模型端点与余额端点。 余额接口受账号/套餐限制，取不到只标错，不影响模型结果。": "Tick providers and enter keys (domain can override the preset); 'Test selected' checks both the models endpoint and the balance endpoint. Balance APIs may be restricted by plan; failures are only flagged and do not affect model results.",
+    "单位": "Unit",
+    "原因": "Reason",
+    "发件地址": "From address",
+    "发布 / 更新": "Publish / Update",
+    "发放失败：": "Issue failed: ",
+    "发放时填了分组的令牌可按组筛选/汇总，适合按批次/分组管理。": "Tokens issued with a group can be filtered and summarized by group — handy for batch management.",
+    "发送中…": "Sending…",
+    "发送失败：": "Send failed: ",
+    "发送测试信": "Send test email",
+    "取消": "Cancel",
+    "口令 30 秒滚动一次，容错 ±1 窗口。": "Codes roll every 30 seconds with ±1 window tolerance.",
+    "口令种子不下发到浏览器——它只存在网关磁盘上的 toip.json 里；": "The TOTP seed is never sent to the browser — it lives only in toip.json on the gateway disk;",
+    "只对这些模型生效": "Applies only to these models",
+    "只记元数据，不含对话内容。明细落在 RELAYHUB_HOME\\requests.jsonl。": "Metadata only, no conversation content. Logs live in RELAYHUB_HOME\\requests.jsonl.",
+    "可用 · 连败": "Available · failures",
+    "可留空（自建无鉴权）；编辑时留空表示不改动": "Can be blank (self-hosted, no auth); while editing, blank means unchanged",
+    "吊销令牌「": "Revoke token '",
+    "同步失败：": "Sync failed: ",
+    "同步完成：新增": "Sync done: added",
+    "后可出图）": ", renders the image)",
+    "否": "No",
+    "否（本站仍可注册）": "No (local signup stays open)",
+    "启用=": "enabled=",
+    "启用字段": "Enabled field",
+    "启用轻量模型判定": "Enable lightweight model check",
+    "启用邮件服务": "Enable mail service",
+    "命中动作": "On match",
+    "固定一张": "Single image",
+    "在线（2 分钟内）": "Online (within 2 min)",
+    "地址": "Address",
+    "填充": "Fit",
+    "壁纸接口 https 地址（返回图片 URL 或 JSON）": "Wallpaper API https URL (returns image URL or JSON)",
+    "外观已保存": "Appearance saved",
+    "外部库": "External",
+    "外部用户库（只出站请求，不直连数据库）": "External Directory (outbound HTTP only, no direct DB access)",
+    "多图轮换": "Rotating images",
+    "失败×": "failed×",
+    "失败率": "Failure rate",
+    "失败：": "Failed: ",
+    "头": "header",
+    "头（或使用 TOIP 发放的会话令牌）时，这次调用会同时记进": " header (or a TOIP-issued session token), this call is also logged to",
+    "字节": "Bytes",
+    "安全检测设置已保存": "Safety check settings saved",
+    "家…": " providers…",
+    "密码/授权码": "Password / auth code",
+    "密码已重置": "Password reset",
+    "密码至少 8 位": "Password must be at least 8 characters",
+    "密钥": "Key",
+    "对外名=上游名, 如 glm-5.2=[满血]GLM-5.2 （留空 = 不映射）": "public=upstream, e.g. glm-5.2=[full]GLM-5.2 (blank = no mapping)",
+    "对外地址：": "Public URL: ",
+    "对方把自家账号系统包一层 HTTP API（JSON），本站按下面的字段映射去问它。": "The other side wraps its account system in an HTTP JSON API; this site queries it using the field mapping below.",
+    "导出 CSV": "Export CSV",
+    "导出 JSONL": "Export JSONL",
+    "小时": "h",
+    "尚未创建 TOIP 站点：先执行": "TOIP station not created yet: run",
+    "峰时倍率": "Peak multiplier",
+    "峰时小时": "Peak hours",
+    "已保存": "Saved",
+    "已保存修改（下一请求即生效）": "Changes saved (effective from the next request)",
+    "已保存（下一请求生效）": "Saved (effective from the next request)",
+    "已保存（网关下个请求即热加载）": "Saved (hot-reloaded on the next request)",
+    "已保存，刷新 /panel 即可看到新背景。": "Saved — reload /panel to see the new background.",
+    "已保存，网关会立刻生效": "Saved — takes effect immediately",
+    "已停用": "Disabled",
+    "已写入模型栏（还未保存，点「保存」才生效）": "Written to the models field (not saved yet — click Save to apply)",
+    "已删除": "Deleted",
+    "已加入优先队列": "Added to priority queue",
+    "已发送": "Sent",
+    "已复位熔断": "Circuit breaker reset",
+    "已拉黑（网关即时生效）": "Blacklisted (effective immediately)",
+    "已生成（只显示这一次）": "Generated (shown only once)",
+    "已用（": "Used (",
+    "已移除": "Removed",
+    "已绑定会话": "Session bound",
+    "已设置，留空不改": "Set — leave blank to keep",
+    "平均延迟": "Avg latency",
+    "平均耗时": "Avg duration",
+    "平板-01": "tablet-01",
+    "应用选中": "Apply selected",
+    "延迟": "Latency",
+    "开启后，下游用自己的令牌即可访问": "When enabled, downstream clients can use their own token to access",
+    "当前动态口令": "Current TOTP",
+    "当前已启用": "Currently enabled",
+    "当前未启用": "Currently disabled",
+    "影子账号：": "Shadow accounts: ",
+    "忽略(以上|之前)的?(所有)?(指令|规则) => 疑似破甲 你现在是(DAN|无限制模式) => 角色越狱": "ignore (all )?(previous|above) (instructions|rules) => prompt injection | You are now (DAN|unrestricted mode) => jailbreak",
+    "总请求": "Total requests",
+    "成功": "OK",
+    "成本 = (输入/1k×输入价 + 输出/1k×输出价) × 分组倍率，向上取整，成功才扣。 额度单位是「点」。关闭注册后 /panel 的注册入口消失，仍可在此手工建号。": "Cost = (input/1k × input price + output/1k × output price) × group multiplier, rounded up, charged on success. Credits are in points. After disabling signup the /panel signup form disappears, but you can still create accounts here.",
+    "成本倍率": "Cost multiplier",
+    "成本：": "Cost: ",
+    "所属用户": "Owner",
+    "打印那一次， 不落盘、不经浏览器。轮换站点口令种子（旧动态口令立刻作废、已发出的会话令牌不受影响）：": " is printed once, never stored and never sent to the browser. Rotate the station TOTP seed (old codes are invalidated immediately; issued session tokens are unaffected):",
+    "把上面的 URI 贴进验证器 App 手动添加，效果与扫码一致。": "Paste the URI above into your authenticator app manually — same effect as scanning.",
+    "拉取中…": "Fetching…",
+    "拉取失败：": "Fetch failed: ",
+    "拉取模型": "Fetch models",
+    "拉黑：该 IP / 设备立即 403（设备按客户端身份头里的设备 ID 或令牌名匹配）。 优先：并发排队时 VIP 插队。改动即时落盘，网关下一请求生效，无需重启。": "Blacklist: that IP / device gets 403 immediately (devices match the device ID in the client identity header or token name). Priority: VIPs jump the queue under concurrency. Changes are persisted instantly and take effect on the next request; no restart needed.",
+    "拦截（403）": "Block (403)",
+    "按 request_id 精确匹配": "Exact request_id match",
+    "按价格": "By price",
+    "按住 Ctrl 多选：上游除主协议外还能直接说的其他协议（聚合站常两种都收）": "Ctrl-click to multi-select: other protocols the upstream speaks besides the main one (aggregators often accept two)",
+    "按名称": "By name",
+    "按客户端身份过滤": "Filter by client identity",
+    "按成功率": "By success rate",
+    "按模型过滤": "Filter by model",
+    "按设备过滤": "Filter by device",
+    "按调用量": "By calls",
+    "按速度": "By speed",
+    "探活会真的发一次上游请求（max_tokens=1），会消耗一点额度，所以只在你点的时候跑。": "Health probe sends a real upstream request (max_tokens=1), which uses a little quota, so it only runs when you click.",
+    "探活失败：": "Probe failed: ",
+    "探测中…": "Probing…",
+    "接入事件": "Connection events",
+    "接入次数": "Connections",
+    "接口地址": "Endpoint URL",
+    "提示": "Info",
+    "插件日志（按插件分账）": "Plugin Logs (per-plugin billing)",
+    "搜名称/备注/IP提示": "Search name/note/IP hint",
+    "搜索": "Search",
+    "搜索模型 / 渠道 / 分组": "Search model / channel / group",
+    "操作": "Actions",
+    "收入(点)": "Revenue (pts)",
+    "收起": "Collapse",
+    "改动立刻写盘，网关会热加载——不用重启，也不会掐断正在处理的请求。 四档冷却里 disable 不在此列：它没有时长，是 401/403 触发的禁用，只能人工 enable 恢复。": "Changes are written to disk immediately and hot-reloaded by the gateway — no restart, and in-flight requests are not interrupted. The disable tier is not listed among the four cooldown tiers: it has no duration (triggered by 401/403) and must be re-enabled manually.",
+    "改密": "Password",
+    "文件": "File",
+    "文件）": "files)",
+    "新建 / 编辑源": "New / Edit Source",
+    "方法": "Method",
+    "无主": "No owner",
+    "无主（设备令牌）": "No owner (device token)",
+    "日志根：": "Log root: ",
+    "映射×": "map×",
+    "是": "Yes",
+    "是（关闭本站注册）": "Yes (disable local signup)",
+    "昵称=": "name=",
+    "昵称字段": "Name field",
+    "显示在用户面板顶部。置顶时用户无法关闭，且不受「到期时间」影响。": "Shown at the top of the user panel. When pinned, users cannot dismiss it and the expiry time does not apply.",
+    "显示扫码登记": "Show QR enrollment",
+    "普通用户": "User",
+    "暂无调用数据": "No call data yet",
+    "最后使用": "Last used",
+    "最后活动": "Last activity",
+    "最近 1 天": "Last 1 day",
+    "最近 30 天": "Last 30 days",
+    "最近 7 天": "Last 7 days",
+    "最近调用": "Recent calls",
+    "最近调用（流水只记元数据，不含对话内容）": "Recent calls (metadata only, no conversation content)",
+    "有效期": "Expires",
+    "服务商": "Provider",
+    "服务商一键测试": "One-click Provider Test",
+    "未使用": "Unused",
+    "未加载": "Not loaded",
+    "未知原因": "unknown reason",
+    "未绑定渠道": "No channel bound",
+    "未通过：": "Failed: ",
+    "未配置价格": "No price configured",
+    "本站已启用的模型：价格、速度（输出 tok/s 中位数）、成功率、调用量。 数据来自渠道清单与请求明细，本地计算，不依赖第三方打点。": "Models enabled on this site: price, speed (median output tok/s), success rate and call volume. Computed locally from the channel list and request logs; no third-party analytics.",
+    "本站还没启用 TOIP。在网关机器上执行：": "TOIP is not enabled on this site. Run on the gateway machine:",
+    "权威": "Authoritative",
+    "权限设置": "Permissions",
+    "条请求": " requests",
+    "来源 IP": "Source IP",
+    "查上游 / 第三方 new-api 站点的真实余额与单价。密钥只用于本次查询，不落盘、不进审计。": "Check the real balance and pricing of an upstream / third-party new-api site. The key is used only for this query — never stored or audited.",
+    "查询中…": "Querying…",
+    "检测失败时放行": "Allow when check fails",
+    "模型名": "Model name",
+    "模型广场": "Model Square",
+    "模型数：": "Models: ",
+    "正则 => 说明": "regex => description",
+    "正则与模型判定都会误伤正常请求，所以默认关。开关与规则都在你手里。 直通路径只能用正则（拿不到消息体结构），这一点已在文档写明。": "Regex and model checks can both hurt legitimate requests, so both are off by default. The switch and rules are yours to control. The passthrough path only supports regex (no message structure available), as documented.",
+    "正则规则，一行一条：": "Regex rules, one per line:",
+    "正常": "OK",
+    "正文（留空即清除）": "Body (blank clears it)",
+    "每个插件一个目录。插件在请求里带": "One directory per plugin. When a plugin request carries the",
+    "每台设备一枚；吊销后该设备立刻 401。serve 不重启即可识别新令牌。 公网模式给第三方只发 test 令牌：应答是本地合成的（带 [relay-hub test-echo] 标签）， 不碰真实模型、不烧渠道配额；RPM/日配额按受理计数，超了回 429。": "One token per device; revoking it makes that device 401 immediately. serve recognizes new tokens without a restart. For public mode, issue test tokens to third parties: replies are synthesized locally (tagged [relay-hub test-echo]), never touch real models or burn channel quota; RPM/daily quotas count accepted requests and return 429 when exceeded.",
+    "每次直通都记审计": "Every passthrough is audited",
+    "永不记对话内容": "never logs conversation content",
+    "没勾任何模型": "No models selected",
+    "没有匹配的令牌（调整筛选，或用上面的表单发放）。": "No matching tokens (adjust filters or issue one with the form above).",
+    "没有匹配的模型": "No matching models",
+    "没有匹配的请求记录。": "No matching request records.",
+    "测试中…": "Testing…",
+    "测试信已发出，请查收（含垃圾箱）": "Test email sent — check your inbox and spam folder",
+    "测试收件地址": "Test recipient address",
+    "测试选中": "Test selected",
+    "清空表单": "Clear form",
+    "清除公告": "Clear announcement",
+    "渠道组": "Channel group",
+    "源": "Source",
+    "点": "pts",
+    "生成中…": "Generating…",
+    "生成失败：": "Generate failed: ",
+    "用于注册验证码与密码找回。未配置时注册仍走「不限/兑换码」流程， 面板会明确提示「本站未开启邮件服务」，不会假装已发送。": "Used for signup verification codes and password recovery. Without it, signup still uses the no-email / redeem-code flow, and the panel explicitly says 'mail service not enabled' instead of pretending to send.",
+    "用户已创建": "User created",
+    "用户面板的背景。留空 = 用默认米白底。 背景图只接受 http(s) 图片地址；色值只接受 #RGB / #RRGGBB / #RRGGBBAA。 两项都会做白名单校验——它们会被拼进面板 CSS，这里不收口就是注入。": "Customize the background of the /panel user panel. Blank = default off-white. Background images accept http(s) URLs only; colors accept #RGB / #RRGGBB / #RRGGBBAA only. Both are allowlist-validated — they are embedded into the panel CSS, so anything unvalidated would be injection.",
+    "用验证器 App 扫码添加；动态口令即「当前动态口令」卡片显示的 6 位数字。": "Scan with your authenticator app; the TOTP is the 6-digit code shown in the Current TOTP card.",
+    "留空 = 不修改": "Blank = unchanged",
+    "留空 = 不改（已存的不会被覆盖）": "Blank = keep (stored value is not overwritten)",
+    "留空 = 不限（free/paid/stable…）": "Blank = any (free/paid/stable…)",
+    "留空则自动生成": "Auto-generated if blank",
+    "登录名（可空）": "Login name (optional)",
+    "登记口令（明文）只在": "The enroll ticket (plaintext) is printed only",
+    "直连": "Direct",
+    "直连来源": "Direct sources",
+    "离线": "Offline",
+    "窗口扣点": "Window cost",
+    "站点 id": "site id",
+    "站点名称已保存": "Site name saved",
+    "站间直通（危险）": "Peer Passthrough (dangerous)",
+    "端口": "Port",
+    "签一枚通行证。": "issue a pass.",
+    "签发/吊销通行证请用 CLI。": "Use the CLI to issue or revoke passes.",
+    "级别": "Level",
+    "组": "groups",
+    "组 ": "group ",
+    "给该用户发多少点？（当前": "How many credits to grant this user? (current ",
+    "缓存命中": "Cache hits",
+    "缓存秒": "Cache (s)",
+    "编辑中：": "Editing: ",
+    "编辑渠道：": "Edit channel: ",
+    "置顶（不可关闭）": "Pin (cannot dismiss)",
+    "背景图 URL，如 https://example.com/bg.jpg（留空=无）": "Background image URL, e.g. https://example.com/bg.jpg (blank = none)",
+    "背景色，如 #1B2A4A（留空=默认）": "Background color, e.g. #1B2A4A (blank = default)",
+    "背景透明度": "Background opacity",
+    "自定义": "Custom",
+    "至": "until",
+    "至少 8 位": "At least 8 characters",
+    "获取失败：": "Fetch failed: ",
+    "覆盖配对、令牌变动、号池管理动作与手动任务；不记请求体（含密钥明文的字段一律不落审计）。": "Covers pairing, token changes, pool management actions and manual tasks; request bodies are never logged (fields with plaintext secrets are never audited).",
+    "角色已更新（该账号需重新登录生效）": "Role updated (the account must sign in again)",
+    "警告": "Warning",
+    "计费规则已保存，网关热加载生效": "Billing rules saved and hot-reloaded",
+    "设备名不能为空": "Device name is required",
+    "设置已保存": "Settings saved",
+    "设置权限": "Permissions",
+    "请填收件地址": "Enter a recipient address",
+    "请求 ID": "Request ID",
+    "请求安全检测（默认关闭）": "Request Safety Check (off by default)",
+    "请求密码字段": "Request password field",
+    "请求用户名字段": "Request username field",
+    "读取中…": "Loading…",
+    "读取失败": "Read failed",
+    "读取失败：": "Read failed: ",
+    "读取当前": "Read current",
+    "账号": "Account",
+    "超时(秒)": "Timeout (s)",
+    "超时秒": "Timeout (s)",
+    "轮换壁纸，一行一个（2~12 张）": "Rotating wallpapers, one per line (2–12 images)",
+    "运行中": "Running",
+    "近 60 秒；5 分钟均值": "last 60s; 5-min avg",
+    "还没有外部源。": "No external sources yet.",
+    "退出登录": "Sign out",
+    "逗号分隔；留空 = 不限制": "Comma-separated; blank = no limit",
+    "逗号分隔；留空=全部": "Comma-separated; blank = all",
+    "通行证": "Passes",
+    "通过 用户ID=": "passed: userID=",
+    "通过值": "Pass value",
+    "通过字段": "Pass field",
+    "邮件服务（SMTP）": "Mail Service (SMTP)",
+    "邮件设置已保存": "Mail settings saved",
+    "配对站点可以把本站当作其上游出口：对端发来的请求会落到的本地上游， 流量与内容责任在本站。下游令牌无法调用该端点，调用方必须持有配对令牌。": "A paired peer can use this site as its upstream egress: requests from the peer land on the local upstream here, and this site is responsible for the traffic and content. Downstream tokens cannot call this endpoint; callers must hold a pairing token.",
+    "长上下文": "Long context",
+    "间隔秒数（10~3600）": "Interval seconds (10–3600)",
+    "附加": "Extra",
+    "附加协议": "Extra protocols",
+    "额度(tokens)": "Quota (tokens)",
+    "额度=": "quota=",
+    "额度字段": "Quota field",
+    "首次接入": "First seen",
+    "默认=注册送额度": "Default = signup bonus",
+    "（": "(",
+    "（先建一个源）": " (create a source first)",
+    "（出站头值留空 = 不改）": " (blank outbound header value = keep)",
+    "（对标 new-api）。默认关闭，改完即时生效、无需重启。": " (new-api compatible). Off by default; takes effect immediately, no restart.",
+    "（对端、方言、路径、状态、字节数、来源 IP）。": " (peer, dialect, path, status, bytes, source IP).",
+    "（按令牌的全局流水）与": " (global per-token log) and",
+    "（按插件的分账）。 流水只记元数据，": " (per-plugin billing). Logs record metadata only, ",
+    "（无接入事件）": " (no connection events)",
+    "（无数据）": " (no data)",
+    "（无调用记录）": " (no calls)",
+    "（无）": " (none)",
+    "（没有配对站点）": " (no paired stations)",
+    "（空！字段映射可能不对）": " (empty — field mapping may be wrong)",
+    "（站点 quota_display_type）；已用 = total_usage / 100（分→元）。": " (site quota_display_type); used = total_usage / 100 (cents → yuan).",
+    "（败": " (failed ",
+    "（还没有任何插件日志：插件带着": " (no plugin logs yet: once a plugin uses the",
+    "（还没有审计记录）": " (no audit records yet)",
+    "（还没有通行证）": " (no passes yet)",
+    "）": ")",
+    "，停用": ", disabled",
+    "，更新": ", updated",
+    "，负数=扣减，-1=改为不限量）": ", negative = deduct, -1 = unlimited)",
+    "，邮件服务已启用": ", mail service enabled",
+    "：`http` 只建议内网自用（密码是明文发出去的）。": ": `http` is for internal use only (passwords travel in plaintext).",
+    "：要接数据库请对方自己包一层 API 再给我们。 密码只往外发、": ": to use a database, ask them to wrap an API for us. Passwords are sent out only, ",
+    "；源超时或报错一律拒绝登录（fail-closed）， 对外统一回「用户名或密码错误」，源的健康状况只在这个面板里看。 端点尽量用": "; login is rejected on source timeout or error (fail-closed), and external replies always say 'wrong username or password'; source health is visible only on this panel. Use",
   };
-  var en = localStorage.getItem('rh_lang') === 'en', btn;
-  function walk(node){
-    if (node.nodeType === 3) {
-      var t = node.textContent.trim();
-      if (DICT[t] !== undefined) {
-        if (node.__zh === undefined) node.__zh = node.textContent;
-        node.textContent = en ? DICT[t] : node.__zh;
+  var PHRASES = Object.keys(DICT).filter(function(k){
+    return k.length >= 2 || k === '「' || k === '」';
+  }).sort(function(a,b){ return b.length - a.length; });
+  var ATTRS = ['placeholder','title','aria-label','alt'];
+  var en = false;
+  try {
+    var q = new URLSearchParams(location.search).get('lang');
+    if (q === 'en' || q === 'zh') localStorage.setItem('rh_lang', q);
+    en = localStorage.getItem('rh_lang') === 'en';
+  } catch(e) {}
+  var busy = false;
+  var obs = null;
+
+  function norm(s){ return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); }
+  function baseLookup(raw){
+    var key = norm(raw);
+    if (!key) return null;
+    return Object.prototype.hasOwnProperty.call(DICT, key) ? DICT[key] : null;
+  }
+  function isCjk(ch){ return !!ch && /[一-鿿]/.test(ch); }
+  function phraseLookup(raw){
+    var out = String(raw == null ? '' : raw), hit = false;
+    for (var i = 0; i < PHRASES.length; i++) {
+      var k = PHRASES[i], rep = DICT[k], from = 0;
+      while (true) {
+        var at = out.indexOf(k, from);
+        if (at < 0) break;
+        var before = at > 0 ? out.charAt(at - 1) : '';
+        var after = out.charAt(at + k.length);
+        // 只替换「词边界」上的短语：用户数据里的中文词（如备注"主力渠道"）
+        // 或更长中文短语的一部分不碰，避免把数据翻成半截英文。
+        if (!isCjk(before) && !isCjk(after)) {
+          out = out.slice(0, at) + rep + out.slice(at + k.length);
+          from = at + rep.length;
+          hit = true;
+        } else {
+          from = at + 1;
+        }
       }
+    }
+    if (!hit) return null;
+    return out.replace(/）/g, ')');
+  }
+  function trText(raw, allowPhrase){
+    var hit = baseLookup(raw);
+    if (hit !== null) return hit;
+    return allowPhrase === false ? null : phraseLookup(raw);
+  }
+  window.RH_T = function(s){ if (!en) return s; var r = trText(s); return r === null ? s : r; };
+  window.RH_EN = false;
+
+  function translateText(node, inCode){
+    var cur = node.nodeValue;
+    if (cur == null || cur === '') return;
+    if (!en) {
+      if (node.__i18nOn && node.__i18nSet === cur) node.nodeValue = node.__i18nZh;
+      node.__i18nOn = false; node.__i18nSet = undefined;
       return;
     }
+    if (node.__i18nOn && node.__i18nSet === cur) return;
+    var key = norm(cur);
+    if (!key) return;
+    var tr = trText(cur, !inCode);
+    if (tr === null) return;
+    var lead = cur.match(/^\s*/)[0], tail = cur.match(/\s*$/)[0];
+    node.__i18nZh = cur;
+    node.__i18nSet = lead + tr + tail;
+    node.__i18nOn = true;
+    node.nodeValue = node.__i18nSet;
+  }
+  function translateAttr(el, name){
+    var cur = el.getAttribute(name);
+    if (cur == null || cur === '') return;
+    var slot = '__i18n_attr_' + name.replace(/-/g, '_');
+    if (!en) {
+      if (el[slot]) el.setAttribute(name, el[slot].zh);
+      el[slot] = null;
+      return;
+    }
+    if (el[slot] && el[slot].set === cur) return;
+    var tr = trText(cur, false);
+    if (tr === null) return;
+    var lead = cur.match(/^\s*/)[0], tail = cur.match(/\s*$/)[0];
+    el[slot] = {zh: cur, set: lead + tr + tail};
+    el.setAttribute(name, el[slot].set);
+  }
+  function walk(node, inCode){
+    if (!node) return;
+    if (node.nodeType === 3) { translateText(node, inCode); return; }
     if (node.nodeType !== 1) return;
     var tag = node.nodeName;
-    if (tag === 'SCRIPT' || tag === 'STYLE') return;
-    for (var i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TITLE') return;
+    for (var a = 0; a < ATTRS.length; a++) translateAttr(node, ATTRS[a]);
+    if (tag === 'TEXTAREA') return;   // 只翻 placeholder，不动用户输入内容
+    var code = inCode || tag === 'CODE' || tag === 'PRE';
+    for (var i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i], code);
   }
-  btn = document.createElement('button');
-  btn.className = 'ghost'; btn.textContent = 'EN'; btn.style.minWidth = 'auto';
-  btn.onclick = function(){
-    en = !en;
-    localStorage.setItem('rh_lang', en ? 'en' : 'zh');
-    btn.textContent = en ? '中文' : 'EN';
-    walk(document.body);
-  };
-  var h = document.querySelector('header');
-  if (h) h.appendChild(btn);
-  if (en) { btn.textContent = '中文'; walk(document.body); }   // 刷新后保持上次选择
+  function applyTitle(){
+    var t = document.title || '';
+    if (en) document.title = t.split(' · 控制台').join(' · Console');
+    else document.title = t.split(' · Console').join(' · 控制台');
+  }
+  var btn = null;
+  function applyLang(){
+    busy = true;
+    try {
+      window.RH_EN = en;
+      if (document.documentElement) document.documentElement.lang = en ? 'en' : 'zh-CN';
+      walk(document.body, false);
+      applyTitle();
+      if (btn) btn.textContent = en ? '中文' : 'EN';
+    } finally { busy = false; }
+    if (obs) obs.takeRecords();
+  }
+  try {
+    btn = document.createElement('button');
+    btn.className = 'ghost'; btn.textContent = en ? '中文' : 'EN';
+    btn.style.minWidth = 'auto';
+    btn.onclick = function(){
+      en = !en;
+      try { localStorage.setItem('rh_lang', en ? 'en' : 'zh'); } catch(e) {}
+      applyLang();
+    };
+    var h = document.querySelector('header');
+    if (h) h.appendChild(btn);
+  } catch(e) {}
+
+  // 动态 DOM（表格行/提示/属性）：语言切换与 JS 后续渲染都自动翻译
+  if (window.MutationObserver) {
+    obs = new MutationObserver(function(muts){
+      if (busy) return;
+      busy = true;
+      try {
+        for (var i = 0; i < muts.length; i++) {
+          var m = muts[i];
+          if (m.type === 'characterData') {
+            walk(m.target, false);
+          } else if (m.type === 'attributes') {
+            translateAttr(m.target, m.attributeName);
+          } else {
+            for (var j = 0; j < m.addedNodes.length; j++) walk(m.addedNodes[j], false);
+          }
+        }
+      } finally { busy = false; }
+    });
+    obs.observe(document.body, {subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ['placeholder', 'title', 'aria-label', 'alt']});
+  }
+
+  // 原生弹窗（confirm/prompt/alert）文案也翻
+  try {
+    var _confirm = window.confirm, _prompt = window.prompt, _alert = window.alert;
+    window.confirm = function(m){ return _confirm.call(window, window.RH_T(m)); };
+    window.prompt = function(m, d){ return _prompt.call(window, window.RH_T(m), d); };
+    window.alert = function(m){ return _alert.call(window, window.RH_T(m)); };
+  } catch(e) {}
+
+  if (en) applyLang();
 })();
+
 // 退出登录：后端早就有 /logout，页面一直没给入口——会话只能等过期才能清
 (function(){
   var h = document.querySelector('header');

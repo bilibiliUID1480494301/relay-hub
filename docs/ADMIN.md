@@ -333,11 +333,19 @@ modalities / ratio / completion_ratio` 规范化后 sha256 前 16 位），只�
 ## Language note / 语言说明
 
 This document is **Chinese-first**. The endpoint table above is language-neutral and can be read  
-directly; the admin console itself has an EN/中文 toggle in the top-right (choice is remembered in  
-`localStorage`). A full English translation of `docs/` is still TODO.
+directly; the admin console has a complete EN / 中文 toggle in the top-right. The choice is remembered  
+in `localStorage`; append `?lang=en` or `?lang=zh` to the console URL to force one. Switching covers  
+static text, `placeholder` / `title` / `aria-label` / `alt` attributes, JS-rendered rows and toasts  
+(`MutationObserver`), and native `confirm` / `prompt` / `alert` dialogs. Error strings returned by  
+server APIs stay Chinese, and user data (notes, token names, etc.) is never translated.  
+`tests/test_admin_i18n.py` enforces that every static CJK text node and translatable attribute has a  
+dictionary entry. A full English translation of `docs/` is still TODO.
 
-本文档**以中文为主**。上面的端点表与语言无关，可直接阅读；管理面右上角有 EN/中文 切换  
-（选择记在 `localStorage`）。`docs/` 的完整英文版尚未翻译。
+本文档**以中文为主**。上面的端点表与语言无关，可直接阅读；管理面右上角的 EN/中文 切换覆盖全页：  
+静态文案、输入框 `placeholder` 与 `title` / `aria-label` / `alt` 属性、JS 动态渲染的表格行和提示  
+（`MutationObserver`）、原生 `confirm` / `prompt` / `alert` 弹窗都会随语言切换；`?lang=en|zh` 可强制指定，  
+选择记在 `localStorage`。服务端接口返回的报错文本仍为中文，用户数据（备注、令牌名等）不翻译。  
+`tests/test_admin_i18n.py` 校验静态文本与可译属性 100% 被字典覆盖。`docs/` 的完整英文版尚未翻译。
 
 ## 邮件服务（SMTP）
 

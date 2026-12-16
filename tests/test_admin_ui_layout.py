@@ -74,7 +74,7 @@ def test_misc_ui_fixes():
     # 复选框 label 统一用 .check，不再硬编码颜色
     assert "color:#b45309" not in HTML
     assert '<label class="check warn-text">' in HTML
-    # i18n 字典覆盖新增分组/标题
-    for key in ('"接入":"Access"', '"用户与计费":"Users & Billing"',
-                '"站点设置":"Site Settings"'):
-        assert key in HTML, key
+    # i18n 字典覆盖新增分组/标题（键值间可能有空白，按正则匹配）
+    for key, val in (("接入", "Access"), ("用户与计费", "Users & Billing"),
+                     ("站点设置", "Site Settings")):
+        assert re.search(r'"%s"\s*:\s*"%s"' % (re.escape(key), re.escape(val)), HTML), key
