@@ -18,13 +18,16 @@ DIRECT_LABEL = "直连 API 令牌"
 
 
 def _bucket() -> dict[str, Any]:
-    return {"requests": 0, "ok": 0, "failed": 0, "tokens_in": 0, "tokens_out": 0, "cost": 0}
+    return {"requests": 0, "ok": 0, "failed": 0, "cancelled": 0,
+            "tokens_in": 0, "tokens_out": 0, "cost": 0}
 
 
 def _add(bucket: dict[str, Any], entry: dict[str, Any]) -> None:
     bucket["requests"] += 1
     if entry.get("ok"):
         bucket["ok"] += 1
+    elif entry.get("cancelled"):
+        bucket["cancelled"] += 1
     else:
         bucket["failed"] += 1
     bucket["tokens_in"] += int(entry.get("tokens_in") or 0)

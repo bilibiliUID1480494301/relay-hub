@@ -41,6 +41,7 @@ def test_log_never_contains_content_fields(tmp_path: Path) -> None:
     assert keys <= {
         "ts", "token", "dialect", "model", "channel", "ok", "stream",
         "status", "tokens_in", "tokens_out", "latency_ms", "reason",
+        "cancelled",
     }
 
 

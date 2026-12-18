@@ -39,7 +39,10 @@ def summarize(rows: Iterable[dict[str, Any]], *, now: float | None = None,
     rpm_15m, tpm_15m = rate(900)
 
     ok = sum(1 for e in window if e.get("ok"))
-    failed = len(window) - ok
+    # 客户端自己断开（cancelled）不算失败：失败率统计的是网关/上游问题，
+    # 客户端超时或取消不能把错误率打满（12-16 线上误报的教训）。
+    cancelled = sum(1 for e in window if e.get("cancelled") and not e.get("ok"))
+    failed = len(window) - ok - cancelled
     tokens_in = sum(int(e.get("tokens_in") or 0) for e in window)
     tokens_out = sum(int(e.get("tokens_out") or 0) for e in window)
     cost = sum(int(e.get("cost") or 0) for e in window)
@@ -56,7 +59,7 @@ def summarize(rows: Iterable[dict[str, Any]], *, now: float | None = None,
             row["requests"] += 1
             row["tokens"] += _tokens(entry)
             row["cost"] += int(entry.get("cost") or 0)
-            if not entry.get("ok"):
+            if not entry.get("ok") and not entry.get("cancelled"):
                 row["failed"] += 1
         return sorted(table.values(), key=lambda r: r["tokens"], reverse=True)[:top]
 
@@ -81,6 +84,7 @@ def summarize(rows: Iterable[dict[str, Any]], *, now: float | None = None,
         "requests": len(window),
         "ok": ok,
         "failed": failed,
+        "cancelled": cancelled,
         "fail_rate": round(failed / len(window), 4) if window else 0.0,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,

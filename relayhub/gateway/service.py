@@ -97,6 +97,15 @@ ANTHROPIC_VERSION = "2023-06-01"
 # 宁可让客户端看到一次 RST，也不为了一个 401 去读 10MB）。
 MAX_DRAIN_BODY = 1 << 20
 
+# 客户端提前断开（关页/超时/它自己取消）的统一归因串。它既不是上游失败，
+# 也不是网关异常：明细里记 reason=client closed 且 cancelled=True，错误率
+# 统计不再把它算进 failed（以前和真正的失败混在一起，错误率虚高）。
+CLIENT_CLOSED_REASON = "client closed"
+
+
+class ClientClosed(Exception):
+    """写响应/SSE 时对端已断开（BrokenPipe/ConnectionReset）：与上游流错误分开。"""
+
 
 class ChannelError(RuntimeError):
     """演示用渠道故障（真实上游错误见 upstream.UpstreamError）。"""
@@ -296,6 +305,14 @@ def openai_completion(model: str, message: dict[str, Any]) -> dict[str, Any]:
     tokens_in = int(usage.get("input_tokens") or 0)
     tokens_out = int(usage.get("output_tokens") or 0)
     text = _message_text(message)
+    # 思维链必须回传给 OpenAI 客户端（reasoning_content）：上游给的是它，
+    # 对 OpenAI 客户端丢掉的话，非流式响应会比上游少一整段；流式更是会
+    # 在长思考期间没有任何字节（见 openai_chunks 的 thinking_delta 分支）。
+    reasoning = "".join(
+        str(block.get("thinking") or "")
+        for block in message.get("content") or []
+        if isinstance(block, dict) and block.get("type") == "thinking"
+    )
     tool_uses = [
         block
         for block in message.get("content") or []
@@ -305,6 +322,8 @@ def openai_completion(model: str, message: dict[str, Any]) -> dict[str, Any]:
         "role": "assistant",
         "content": text if not tool_uses else (text or ""),
     }
+    if reasoning:
+        assistant["reasoning_content"] = reasoning
     if tool_uses:
         assistant["tool_calls"] = [
             {
@@ -601,6 +620,13 @@ def openai_chunks(
             dtype = delta.get("type")
             if dtype == "text_delta" and delta.get("text"):
                 yield chunk({"content": str(delta["text"])})
+            elif dtype == "thinking_delta" and delta.get("thinking"):
+                # 上游 OpenAI 兼容模型（deepseek/glm/kimi 等）的 reasoning_content
+                # 进来时被归一成 Anthropic thinking 块；回给 OpenAI 客户端必须
+                # 还原成 delta.reasoning_content。以前这里漏了这个分支 → 长思考
+                # 期间客户端一个字节都收不到，只能超时/断流（线上表现为
+                # stream interrupted 飙升）。保留字段名与请求侧翻译一致。
+                yield chunk({"reasoning_content": str(delta["thinking"])})
             elif dtype == "input_json_delta":
                 ai = int(payload.get("index") or 0)
                 oi = tool_index_map.get(ai, 0)
@@ -2558,8 +2584,12 @@ class RelayHandler(_AdminHandler):
         tool_search: int = 0,
         tool_fetch: int = 0,
         tool_image: int = 0,
+        cancelled: bool = False,
     ) -> None:
         """写一条请求明细。终端只有一个：本方法不该被同一请求调两次。"""
+        # 同一请求只允许落一行：写响应失败时 do_POST 的兜底会再进来一次，
+        # 靠这个标记避免把一次成功记成「成功 + 500 失败」两条（12-16 线上实证）。
+        self._req_logged = True
         if identity is not None:
             # 名字#尾4：纯名字归因有歧义（重名/不可见名，见 token_label 文档）
             who = token_label(identity)
@@ -2628,6 +2658,7 @@ class RelayHandler(_AdminHandler):
             tool_search=tool_search,
             tool_fetch=tool_fetch,
             tool_image=tool_image,
+            cancelled=cancelled,
         )
 
     # -- 插件身份与插件日志 ------------------------------------------------
@@ -2884,6 +2915,7 @@ class RelayHandler(_AdminHandler):
 
         usage: dict | None = None
         ok = True
+        client_closed = False
         try:
             if streaming:
                 self._begin_sse()
@@ -2892,7 +2924,13 @@ class RelayHandler(_AdminHandler):
                     chunk = response.read(2048)
                     if not chunk:
                         break
-                    self._write_chunk(chunk)
+                    try:
+                        self._write_chunk(chunk)
+                    except OSError:
+                        # 对端已断开：别把写客户端失败记成上游流中断
+                        client_closed = True
+                        ok = False
+                        break
                     pending += chunk
                     while b"\n\n" in pending:
                         frame, pending = pending.split(b"\n\n", 1)
@@ -2907,12 +2945,16 @@ class RelayHandler(_AdminHandler):
                 if payload is None:
                     ok = False
                 else:
-                    self.send_response(200)
-                    self._echo_request_id()
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    try:
+                        self.send_response(200)
+                        self._echo_request_id()
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    except OSError:
+                        client_closed = True
+                        ok = False
         except Exception:  # noqa: BLE001 - 已开始写流，只能收尾计费
             ok = False
         finally:
@@ -2956,7 +2998,9 @@ class RelayHandler(_AdminHandler):
             tokens_in=tokens_in, tokens_out=tokens_out, cache_read=cache_read,
             cost=cost, upstream_cost=up_cost, channel=key.label,
             upstream_cost_yuan_str=up_yuan,
-            reason="" if ok else "stream interrupted",
+            reason=("" if ok else CLIENT_CLOSED_REASON if client_closed
+                    else "stream interrupted"),
+            cancelled=client_closed,
         )
 
     def _peer_relay(self, key: Any, path: str, streaming: bool, dialect: str,
@@ -3783,6 +3827,9 @@ class RelayHandler(_AdminHandler):
         except ValueError:
             self._body_len = 0
         self._body_read = 0
+        # 每个请求独立：是否已写 reqlog + 当前转发上下文（客户端断开兜底用）
+        self._req_logged = False
+        self._req_ctx: dict[str, Any] | None = None
         return request_id
 
     # -- 管理面并入（/_admin 前缀）----------------------------------------
@@ -4200,6 +4247,10 @@ class RelayHandler(_AdminHandler):
             return
         try:
             self._post()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            # 客户端提前断开（写响应/错误体时对端已关）：不是网关 500。
+            # 以前走下面的兜底，会为同一 req_id 再记一条 500 + errors.log 堆栈。
+            self._note_client_closed(exc)
         except Exception as exc:  # noqa: BLE001
             # 兜底：handler 里抛未捕获异常时，socketserver 只会静默掐断连接，
             # 客户端看到的是 RemoteDisconnected（像网络问题），排查方向会被带偏。
@@ -5254,6 +5305,34 @@ class RelayHandler(_AdminHandler):
         report = usageagg_module.aggregate(entries, since=since, group_by="client")
         self._send_json(200, {"ok": True, "days": days, **report})
 
+    def _note_client_closed(self, exc: BaseException) -> None:
+        """客户端提前断开（BrokenPipe/ConnectionReset）：不是网关错误。
+
+        - 已经写过 reqlog（响应已生成并记账）就不再补第二条：同一请求记两行
+          会把错误率翻倍（12-16 线上 12 条 500 全是这么来的，req_id 都相同）。
+        - 还没写过就补一条 cancelled=true 的明细，原因记 client closed，
+          不写 errors.log、不刷 500 堆栈、不尝试再写错误响应（对端已死）。
+        """
+        if getattr(self, "_req_logged", False):
+            return
+        ctx = getattr(self, "_req_ctx", None)
+        if not ctx:
+            return
+        try:
+            self._log_request(
+                started=float(ctx.get("started") or time.monotonic()),
+                dialect=str(ctx.get("dialect") or ""),
+                model=str(ctx.get("model") or ""),
+                identity=ctx.get("identity"),
+                ok=False,
+                stream=bool(ctx.get("stream")),
+                status=499,
+                reason=CLIENT_CLOSED_REASON,
+                cancelled=True,
+            )
+        except Exception:  # noqa: BLE001 - 记日志失败绝不再抛
+            pass
+
     def _note_unhandled(self, exc: BaseException) -> None:
         """500 必须可查：stderr（pythonw 下无处可去）+ errors.log + 请求日志。
 
@@ -5991,12 +6070,14 @@ class RelayHandler(_AdminHandler):
         except RouterError as exc:
             kind = "not_found_error" if exc.status == 404 else "api_error"
             self._record(identity, False)
-            self._error(exc.status, str(exc), kind, dialect, code=getattr(exc, "code", None) or None,
-                retry_after=getattr(exc, "retry_after", None),)
+            # 先落明细再写错误体：写错误体时对端可能已断开（BrokenPipe），
+            # 那样就永远走不到后面的 _log_request，真实的上游失败原因会丢。
             self._log_request(
                 started=started, dialect=dialect, model=model, identity=identity,
                 ok=False, status=exc.status, reason=(getattr(exc, "detail", "") or str(exc))[:200],
             )
+            self._error(exc.status, str(exc), kind, dialect, code=getattr(exc, "code", None) or None,
+                retry_after=getattr(exc, "retry_after", None),)
             return
         self._send_json(200, data)
         self._log_request(
@@ -6016,6 +6097,10 @@ class RelayHandler(_AdminHandler):
         trace_headers: dict[str, str],
         fp: str | None,
     ) -> None:
+        # 记下本请求的可归因上下文：客户端在写响应时断开，do_POST 兜底只能
+        # 靠它补一条带 token/model 的 client closed 明细（不是无主 500 行）。
+        self._req_ctx = {"started": started, "dialect": dialect, "model": model,
+                         "stream": bool(streaming), "identity": identity}
         router = self.test_router if is_test else self.router
 
         _pick_native = getattr(self.router, "responses_native_key", None)
@@ -6135,16 +6220,20 @@ class RelayHandler(_AdminHandler):
                 self.users.settle(identity.user_id, pre, 0)  # 上游失败：预扣全退
             kind = "not_found_error" if exc.status == 404 else "api_error"
             self._record(identity, False)
-            self._error(exc.status, str(exc), kind, dialect, code=getattr(exc, "code", None) or None,
-                retry_after=getattr(exc, "retry_after", None),)
+            # 先落明细再写错误体：写错误体时对端可能已断开（BrokenPipe），
+            # 那样就永远走不到后面的 _log_request，真实的上游失败原因会丢。
             self._log_request(
                 started=started, dialect=dialect, model=model, identity=identity,
                 ok=False, status=exc.status, reason=(getattr(exc, "detail", "") or str(exc))[:200],
             )
+            self._error(exc.status, str(exc), kind, dialect, code=getattr(exc, "code", None) or None,
+                retry_after=getattr(exc, "retry_after", None),)
             return
 
         if streaming:
-            ok = self._emit_stream(outcome, dialect)
+            stream_state, stream_detail = self._emit_stream(outcome, dialect)
+            ok = stream_state == "ok"
+            client_closed = stream_state == "client_closed"
             usage = outcome.usage
             # usage 在流尾才被填充，_emit_stream 消费完生成器后这里才读得到
             tokens_in, tokens_out = (usage.input, usage.output) if usage else (0, 0)
@@ -6184,7 +6273,10 @@ class RelayHandler(_AdminHandler):
                 cache_read=cache_read, cache_creation=cache_creation,
                 cost=cost, upstream_cost=up_cost, channel=outcome.label,
                 upstream_cost_yuan_str=up_yuan,
-                reason="" if ok else "stream interrupted",
+                reason=("" if ok else
+                        CLIENT_CLOSED_REASON if client_closed
+                        else ("stream interrupted" + (": " + stream_detail if stream_detail else ""))),
+                cancelled=client_closed,
                 tool_search=tool_search, tool_fetch=tool_fetch, tool_image=tool_image,
             )
             return
@@ -6261,23 +6353,48 @@ class RelayHandler(_AdminHandler):
         else:
             self._send_json(200, outcome.message)
 
-    def _emit_stream(self, outcome: RelayOutcome, dialect: str = "anthropic") -> bool:
-        """写整条流。返回 False 表示中途出错（调用方据此记令牌失败，不再补状态码）。"""
+    def _client_write(self, text: str) -> None:
+        """写客户端：对端断了（BrokenPipe/Reset）单独抛 ClientClosed，别和上游错误混。"""
+        try:
+            self._sse_raw(text)
+        except OSError as exc:
+            raise ClientClosed(str(exc)) from exc
+
+    def _client_sse(self, event: str, payload: dict[str, Any]) -> None:
+        try:
+            self._sse(event, payload)
+        except OSError as exc:
+            raise ClientClosed(str(exc)) from exc
+
+    def _emit_stream(self, outcome: RelayOutcome, dialect: str = "anthropic") -> tuple[str, str]:
+        """写整条流。返回 (state, detail)：ok / client_closed / upstream_error。
+
+        为什么要分开：旧实现把「写客户端失败」和「读上游失败」都吞成同一个
+        OSError → 一律记 stream interrupted + 扣预扣 + 报上游渠道失败，于是
+        客户端自己超时断开（长思考期间收不到字节）会把错误率打满、还冤枉渠道。
+        """
         self._begin_sse()
+        stream: Any = None
         try:
             if dialect == "gemini":
-                for chunk in gemini_api.to_gemini_chunks(outcome.events or ()):
-                    self._sse_raw(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
+                stream = gemini_api.to_gemini_chunks(outcome.events or ())
+                for chunk in stream:
+                    self._client_write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
             elif dialect == "openai":
-                for item in openai_chunks(outcome.model, outcome.events or ()):
-                    self._sse_raw(f"data: {json.dumps(item, ensure_ascii=False)}\n\n")
-                self._sse_raw("data: [DONE]\n\n")
+                stream = openai_chunks(outcome.model, outcome.events or ())
+                for item in stream:
+                    self._client_write(f"data: {json.dumps(item, ensure_ascii=False)}\n\n")
+                self._client_write("data: [DONE]\n\n")
             elif dialect == "responses":
-                for name, payload in responses_chunks(outcome.model, outcome.events or ()):
-                    self._sse(name, payload)
+                stream = responses_chunks(outcome.model, outcome.events or ())
+                for name, payload in stream:
+                    self._client_sse(name, payload)
             else:
-                for event, payload in outcome.events or ():
-                    self._sse(event, payload)
+                stream = iter(outcome.events or ())
+                for event, payload in stream:
+                    self._client_sse(event, payload)
+        except ClientClosed:
+            return ("client_closed", "")
         except (RouterError, OSError, RuntimeError) as exc:
             # 响应头已发出，改不了状态码；只能发一个 error 事件再收尾。
             # 上游失败已在 router 里记过账，这里不重复计。
@@ -6304,13 +6421,22 @@ class RelayHandler(_AdminHandler):
                     )
             except OSError:
                 pass
-            return False
+            return ("upstream_error", f"{type(exc).__name__}: {message[:160]}")
         finally:
+            # 显式关掉生成器：客户端断开时立刻释放上游连接（router._guard 收到
+            # GeneratorExit 按约定不记渠道失败），别等 GC 才断上游。
+            for iterator in (stream, outcome.events):
+                close = getattr(iterator, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001 - 收尾失败不影响响应
+                        pass
             try:
                 self._end_chunks()
             except OSError:
                 pass
-        return True
+        return ("ok", "")
 
 
 class LoopGuard:

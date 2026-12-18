@@ -1191,9 +1191,11 @@ def _stream_openai_as_anthropic(
         )
 
         text_opened = False
+        text_closed = False
         # 块索引要动态分配：thinking 若出现必占 0，文本顺延到 1，工具块再往后。
         # 写死「文本=0、工具=idx+1」在有思维链时会撞索引，客户端拼出乱序内容。
         thinking_opened = False
+        thinking_closed = False
         text_index = 0
         tool_base = 1
         # OpenAI 把 tool_calls 切成带 index 标记的碎片流过来；这里按 index 聚合。
@@ -1244,6 +1246,14 @@ def _stream_openai_as_anthropic(
                 piece = delta.get("content")
                 if isinstance(piece, str) and piece:
                     if not text_opened:
+                        # Anthropic 的内容块必须顺序开闭：先收尾 thinking 块，
+                        # 再开文本块（否则 block 0 未 stop 就开 block 1）。
+                        if thinking_opened and not thinking_closed:
+                            thinking_closed = True
+                            yield (
+                                "content_block_stop",
+                                {"type": "content_block_stop", "index": 0},
+                            )
                         text_opened = True
                         yield (
                             "content_block_start",
@@ -1267,7 +1277,8 @@ def _stream_openai_as_anthropic(
                     idx = tc.get("index")
                     if not isinstance(idx, int):
                         idx = 0
-                    entry = tools.setdefault(idx, {"id": None, "name": None, "opened": False})
+                    entry = tools.setdefault(idx, {"id": None, "name": None, "opened": False,
+                                                  "block": 0})
                     func = tc.get("function") or {}
                     if tc.get("id") or func.get("id"):
                         entry["id"] = tc.get("id") or func.get("id")
@@ -1278,11 +1289,25 @@ def _stream_openai_as_anthropic(
                         argument = str(argument)
                     if not entry["opened"]:
                         entry["opened"] = True
+                        entry["block"] = tool_base + idx
+                        # 开工具块之前先把还开着的 thinking / text 收尾
+                        if thinking_opened and not thinking_closed:
+                            thinking_closed = True
+                            yield (
+                                "content_block_stop",
+                                {"type": "content_block_stop", "index": 0},
+                            )
+                        if text_opened and not text_closed:
+                            text_closed = True
+                            yield (
+                                "content_block_stop",
+                                {"type": "content_block_stop", "index": text_index},
+                            )
                         yield (
                             "content_block_start",
                             {
                                 "type": "content_block_start",
-                                "index": tool_base + idx,
+                                "index": entry["block"],
                                 "content_block": {
                                     "type": "tool_use",
                                     "id": entry["id"],
@@ -1296,7 +1321,7 @@ def _stream_openai_as_anthropic(
                                 "content_block_delta",
                                 {
                                     "type": "content_block_delta",
-                                    "index": tool_base + idx,
+                                    "index": entry["block"],
                                     "delta": {
                                         "type": "input_json_delta",
                                         "partial_json": argument,
@@ -1308,7 +1333,7 @@ def _stream_openai_as_anthropic(
                             "content_block_delta",
                             {
                                 "type": "content_block_delta",
-                                "index": idx + 1,
+                                "index": entry.get("block", idx + 1),
                                 "delta": {
                                     "type": "input_json_delta",
                                     "partial_json": argument,
@@ -1318,11 +1343,16 @@ def _stream_openai_as_anthropic(
                 if choice.get("finish_reason"):
                     finish_reason = str(choice["finish_reason"])
 
-        if text_opened:
+        if thinking_opened and not thinking_closed:
+            thinking_closed = True
             yield ("content_block_stop", {"type": "content_block_stop", "index": 0})
+        if text_opened and not text_closed:
+            text_closed = True
+            yield ("content_block_stop", {"type": "content_block_stop", "index": text_index})
         for idx in sorted(tools):
             if tools[idx]["opened"]:
-                yield ("content_block_stop", {"type": "content_block_stop", "index": idx + 1})
+                yield ("content_block_stop",
+                       {"type": "content_block_stop", "index": tools[idx].get("block", idx + 1)})
         if not text_opened and not any(t["opened"] for t in tools.values()):
             # 兜底：上游偶尔回一个空响应；补一个空文本块避免 content 为空被客户端拒。
             yield (

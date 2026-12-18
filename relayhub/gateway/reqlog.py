@@ -181,6 +181,9 @@ def record(
     tool_search: int = 0,
     tool_fetch: int = 0,
     tool_image: int = 0,
+    # 客户端提前断开（自己超时/取消）：既不是上游失败也不是网关错误。
+    # 单独打标记，聚合时不计入 failed（否则错误率被客户端行为带偏）。
+    cancelled: bool = False,
 ) -> None:
     """追加一条请求明细。reason 用于失败时的简短归因（不含请求体）。"""
     ts = ts if ts is not None else time.time()
@@ -232,6 +235,8 @@ def record(
         entry["tool_search"] = int(tool_search)
         entry["tool_fetch"] = int(tool_fetch)
         entry["tool_image"] = int(tool_image)
+    if cancelled:
+        entry["cancelled"] = True
     try:
         daily = _daily_path(Path(path), ts)
         _ensure_dir(daily.parent)
@@ -267,9 +272,14 @@ def summarize(entries: list[dict[str, Any]]) -> dict[str, Any]:
         buckets: dict[str, dict[str, int]] = {}
 
         def bump(name: str, e: dict[str, Any]) -> None:
-            slot = buckets.setdefault(str(name), {"requests": 0, "ok": 0, "failed": 0, "tokens_in": 0, "tokens_out": 0, "cache_read": 0, "cost": 0, "upstream_cost": 0})
+            slot = buckets.setdefault(str(name), {"requests": 0, "ok": 0, "failed": 0, "cancelled": 0, "tokens_in": 0, "tokens_out": 0, "cache_read": 0, "cost": 0, "upstream_cost": 0})
             slot["requests"] += 1
-            slot["ok" if e.get("ok") else "failed"] += 1
+            if e.get("ok"):
+                slot["ok"] += 1
+            elif e.get("cancelled"):
+                slot["cancelled"] += 1
+            else:
+                slot["failed"] += 1
             slot["tokens_in"] += int(e.get("tokens_in") or 0)
             slot["tokens_out"] += int(e.get("tokens_out") or 0)
             slot["cache_read"] += int(e.get("cache_read") or 0)
@@ -283,9 +293,14 @@ def summarize(entries: list[dict[str, Any]]) -> dict[str, Any]:
     day_buckets: dict[str, dict[str, int]] = {}
     for e in entries:
         day = time.strftime("%Y-%m-%d", time.localtime(float(e.get("ts") or 0)))
-        slot = day_buckets.setdefault(day, {"requests": 0, "ok": 0, "failed": 0, "tokens_in": 0, "tokens_out": 0, "cache_read": 0, "cost": 0, "upstream_cost": 0})
+        slot = day_buckets.setdefault(day, {"requests": 0, "ok": 0, "failed": 0, "cancelled": 0, "tokens_in": 0, "tokens_out": 0, "cache_read": 0, "cost": 0, "upstream_cost": 0})
         slot["requests"] += 1
-        slot["ok" if e.get("ok") else "failed"] += 1
+        if e.get("ok"):
+            slot["ok"] += 1
+        elif e.get("cancelled"):
+            slot["cancelled"] += 1
+        else:
+            slot["failed"] += 1
         slot["tokens_in"] += int(e.get("tokens_in") or 0)
         slot["tokens_out"] += int(e.get("tokens_out") or 0)
         slot["cache_read"] += int(e.get("cache_read") or 0)
@@ -293,12 +308,14 @@ def summarize(entries: list[dict[str, Any]]) -> dict[str, Any]:
         slot["upstream_cost"] += int(e.get("upstream_cost") or 0)
 
     ok_count = sum(1 for e in entries if e.get("ok"))
+    cancelled_count = sum(1 for e in entries if e.get("cancelled") and not e.get("ok"))
     latencies = [float(e["latency_ms"]) for e in entries if e.get("ok") and e.get("latency_ms")]
     return {
         "window": {
             "requests": len(entries),
             "ok": ok_count,
-            "failed": len(entries) - ok_count,
+            "failed": len(entries) - ok_count - cancelled_count,
+            "cancelled": cancelled_count,
             "tokens_in": sum(int(e.get("tokens_in") or 0) for e in entries),
             "tokens_out": sum(int(e.get("tokens_out") or 0) for e in entries),
             "cache_read": sum(int(e.get("cache_read") or 0) for e in entries),
