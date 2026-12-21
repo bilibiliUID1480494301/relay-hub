@@ -66,6 +66,7 @@ from .router import RelayOutcome, RouterError
 # 冲突方法仍走网关自己的实现）。沙箱只给一个 HTTP 端口，独立 8801 进程起不来，
 # 于是用 /_admin 前缀把号池/用户管理面挂到网关同端口上。
 from .admin import AdminHandler as _AdminHandler  # noqa: E402
+from .admin import decorate_admin_html as _decorate_admin_html  # noqa: E402
 
 ADMIN_MOUNT = "/_admin"
 
@@ -982,6 +983,14 @@ def _panel_bg_css() -> str:
         )
     if image:
         css += f"background-image:url('{image}');"
+    mobile = wp.get("mobile_image") or ""
+    if mobile:
+        # 手机上用竖屏专用图；!important 压过轮换脚本写的内联 background-image
+        css += (
+            "@media (max-width:768px){body{background-image:url('" + mobile + "') !important;"
+            "background-size:cover;background-repeat:no-repeat;"
+            "background-attachment:scroll;background-position:center top;}}"
+        )
     return css or _DEFAULT_BG
 
 
@@ -1032,9 +1041,21 @@ def _apply_panel_theme(html: str) -> str:
         html = html.replace(
             "</head>",
             "<style id=\"rh-panel-glass\">"
-            ":root{--panel:rgba(255,255,255,.86)}"
-            "@media(prefers-color-scheme:dark){:root{--panel:rgba(23,24,27,.86)}}"
-            ".card,.stat,#pn{backdrop-filter:blur(6px)}"
+            ":root{--panel:rgba(255,255,255,.82)}"
+            "@media(prefers-color-scheme:dark){:root{--panel:rgba(23,24,27,.78)}}"
+            ".card,.stat,#pn{backdrop-filter:blur(9px)}"
+            # 登录/注册卡片：半透明玻璃，桌面放左侧留白区（不挡右侧角色），
+            # 手机放底部留白区（不挡上方角色头部）。
+            ".auth-wrap{align-items:center;justify-content:flex-start;box-sizing:border-box;"
+            "padding:28px clamp(18px,7vw,120px)}"
+            ".auth-wrap .box{background:rgba(255,255,255,.64);"
+            "backdrop-filter:blur(16px) saturate(1.12);-webkit-backdrop-filter:blur(16px) saturate(1.12);"
+            "border:1px solid rgba(255,255,255,.55);"
+            "box-shadow:0 20px 55px rgba(15,23,42,.22)}"
+            "@media(prefers-color-scheme:dark){.auth-wrap .box{background:rgba(18,24,34,.58);"
+            "border-color:rgba(255,255,255,.16)}}"
+            "@media(max-width:768px){.auth-wrap{align-items:flex-end;justify-content:center;"
+            "padding:14px 12px 22px}.auth-wrap .box{max-width:460px;background:rgba(255,255,255,.68)}}"
             "</style></head>",
             1,
         )
@@ -1608,12 +1629,13 @@ async function delKey(el){
 }
 
 /* ---------- 模型广场 ---------- */
+function fmtPrice(n){var v=Number(n||0);if(!isFinite(v))return '0';return String(parseFloat(v.toFixed(6)));}
 async function loadMarket(){
   var box=document.getElementById('mk-box');
   var j=await api('/api/user/models?days=7');
   if(!j.ok){box.innerHTML='<p class="err">'+esc(j.error||'加载失败')+'</p>';return;}
   MARKET=j.models||[];LOADED.models=true;
-  document.getElementById('mk-msg').textContent=MARKET.length+' 个模型 · 分组 '+j.group+' ×'+j.group_multiplier+(j.peak_now?'（峰时）':'');
+  document.getElementById('mk-msg').textContent=MARKET.length+' 个模型 · 分组 '+j.group+' ×'+j.group_multiplier+(j.peak_now?'（峰时）':(j.off_peak?'（含闲时折扣）':''));
   renderMarket();
 }
 function renderMarket(){
@@ -1621,21 +1643,38 @@ function renderMarket(){
   if(!MARKET.length){box.innerHTML='<p class="sub">（没有可用模型）</p>';return;}
   var q=(document.getElementById('mk-q').value||'').trim().toLowerCase();
   var key=document.getElementById('mk-sort').value;
-  var list=MARKET.filter(function(m){return !q||m.model.toLowerCase().indexOf(q)>=0;});
+  var list=MARKET.filter(function(m){
+    return !q||(m.model+' '+(m.intro||'')).toLowerCase().indexOf(q)>=0;});
   list.sort(function(a,b){
     if(key==='speed')return b.speed-a.speed;
     if(key==='ok')return b.ok_rate-a.ok_rate;
     if(key==='price')return a.price_in_per_1m-b.price_in_per_1m;
     if(key==='name')return a.model.localeCompare(b.model);
     return b.calls-a.calls;});
+  var units={page:['按页','元/页'],'1k_chars':['按字符','元/千字符'],hour:['按小时','元/小时'],second:['按秒','元/秒']};
   box.innerHTML='<div class="mgrid">'+list.map(function(m){
     var dot=m.warm?'#2e9e6b':'#d79a2b';
     var src={mine:'我的实测',site:'全站数据',none:'暂无数据'}[m.scope]||'';
+    var priceRows='';
+    if(m.unit){
+      var ul=units[m.unit]||['按单位','元/单位'];
+      priceRows='<div class="mrow"><span class="sub">'+esc(ul[0])+'（'+esc(ul[1])+' · 不分时）</span><b>'+fmtPrice(m.unit_price)+'</b></div>';
+    }else if(m.per_call>0&&!(m.price_in_per_1m>0)&&!(m.price_out_per_1m>0)){
+      priceRows='<div class="mrow"><span class="sub">按次（元/次）</span><b>'+fmtPrice(m.per_call)+'</b></div>';
+    }else{
+      priceRows='<div class="mrow"><span class="sub">入 / 出（元/百万）'+(m.time_multiplier&&m.time_multiplier!==1?' · 当前 ×'+m.time_multiplier:'')+'</span><b>'+fmtPrice(m.price_in_per_1m)+' / '+fmtPrice(m.price_out_per_1m)+'</b></div>'
+        +'<div class="mrow"><span class="sub">缓存读（元/百万）</span><b>'+(m.price_cache_per_1m===undefined?'—':fmtPrice(m.price_cache_per_1m))+'</b></div>';
+      if(m.long_ctx){
+        var lk=m.long_ctx.threshold>=1000?Math.round(m.long_ctx.threshold/1000)+'K':String(m.long_ctx.threshold);
+        priceRows+='<div class="mrow"><span class="sub">长上下文（&gt;'+lk+'）</span><b>入 '+fmtPrice(m.long_ctx.price_in_per_1m)+' / 出 '+fmtPrice(m.long_ctx.price_out_per_1m)+'</b></div>';
+      }
+    }
     return '<div class="mcard">'
       +'<div class="mtop"><span style="width:9px;height:9px;border-radius:50%;background:'+dot+';flex:0 0 auto"></span>'
       +'<span class="mname" title="'+esc(m.model)+'">'+esc(m.model)+'</span></div>'
       +'<span class="sub">'+esc(src)+(m.warm?'':' · 冷却中')+'</span>'
-      +'<div class="mrow"><span class="sub">入 / 出（元/百万）</span><b>'+m.price_in_per_1m.toFixed(2)+' / '+m.price_out_per_1m.toFixed(2)+'</b></div>'
+      +(m.intro?'<p class="sub" style="white-space:normal;margin:2px 0 4px;line-height:1.5">'+esc(m.intro)+'</p>':'')
+      +priceRows
       +'<div class="mrow"><span class="sub">速度</span><b>'+(m.speed?m.speed.toFixed(1)+' tok/s':'—')+'</b></div>'
       +'<div class="mrow"><span class="sub">成功率</span><b>'+(m.calls?m.ok_rate.toFixed(1)+'%':'—')+'</b></div>'
       +'<div class="mrow"><span class="sub">调用</span><b>'+(m.calls||0)+'</b></div>'
@@ -2597,6 +2636,18 @@ class RelayHandler(_AdminHandler):
             who = "master"
         else:
             who = "-"
+        # 令牌归属的平台账号用户名：令牌名允许跨用户重名（token_label 只加了
+        # token_id 尾4 消歧），请求记录要能直接按人看，所以再带一个 user 字段。
+        user_name = ""
+        if identity is not None:
+            uid = str(getattr(identity, "user_id", "") or "")
+            users_store = getattr(self, "users", None)
+            if uid and users_store is not None:
+                try:
+                    owner = users_store.pool.get(uid)
+                    user_name = str(getattr(owner, "username", "") or "") if owner is not None else ""
+                except Exception:  # noqa: BLE001 - 日志字段取不到不该影响请求
+                    user_name = ""
         # 客户端身份：本请求解出的身份字段（无则全空，reqlog 就不写这些键）
         ident = getattr(self, "_ident", None) or {}
         ident_bad = ident.get("bad", "")
@@ -2632,6 +2683,7 @@ class RelayHandler(_AdminHandler):
         reqlog.record(
             log_path,
             token=who,
+            user=user_name,
             dialect=dialect,
             model=model,
             channel=channel,
@@ -2723,7 +2775,11 @@ class RelayHandler(_AdminHandler):
         return site_module.load_site(paths.site_path()).name
 
     def _send_html(self, html: str) -> None:
-        html = site_module.render(html, self._site_name())
+        if getattr(self, "_in_admin", False):
+            # 嵌入式管理面（/_admin）：套用和独立管理台同一份壁纸/登录页外观。
+            html = _decorate_admin_html(html, self._site_name())
+        else:
+            html = site_module.render(html, self._site_name())
         if getattr(self, "_in_admin", False):
             html = (html
                     .replace("fetch('/login'", f"fetch('{ADMIN_MOUNT}/login'")
@@ -3968,6 +4024,9 @@ class RelayHandler(_AdminHandler):
         if path == "/ws/notify":
             self._ws_notify()
             return
+        if path == "/assets/" or path.startswith("/assets/"):
+            self._send_asset(path[len("/assets/"):] if path.startswith("/assets/") else "")
+            return
         if path == "/panel/wallpaper":
             self._panel_wallpaper_json()
             return
@@ -4151,6 +4210,10 @@ class RelayHandler(_AdminHandler):
                     ),
                 },
             )
+            return
+        if path == "/api/pricing":
+            # 对标 new-api 的公开模型价目；默认关闭，管理面开关控制。
+            self._public_pricing()
             return
         if path in (
             "/v1/dashboard/billing/subscription",
@@ -4441,6 +4504,47 @@ class RelayHandler(_AdminHandler):
             alerts_module.HUB.unsubscribe(sub)
             conn.close()
 
+    _ASSET_TYPES = {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml",
+        ".ico": "image/x-icon",
+    }
+
+    def _send_asset(self, name: str) -> None:
+        """公开静态资源（壁纸/图标）：只读仓库 assets/ 下的白名单图片文件。
+
+        名字只允许单层文件名 + 白名单后缀，拒绝斜杠/反斜杠/..；resolve 后再
+        relative_to 兜底，杜绝目录穿越。壁纸是公开素材，不需要鉴权。
+        """
+        from urllib.parse import unquote as _unquote
+
+        clean = _unquote(name or "").strip()
+        if (
+            not clean or "/" in clean or "\\" in clean or ".." in clean
+            or clean.startswith(".")
+        ):
+            self._error(404, "未知资源", "not_found_error")
+            return
+        suffix = Path(clean).suffix.lower()
+        content_type = self._ASSET_TYPES.get(suffix)
+        if not content_type:
+            self._error(404, "未知资源", "not_found_error")
+            return
+        root = (Path(__file__).resolve().parents[2] / "assets").resolve()
+        try:
+            target = (root / clean).resolve()
+            target.relative_to(root)
+            data = target.read_bytes()
+        except (OSError, ValueError):
+            self._error(404, "未知资源", "not_found_error")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _panel_wallpaper_json(self) -> None:
         """给面板自己的代理端点：返回 {url}，不含任何凭据。"""
         url = _fetch_wallpaper_url()
@@ -4534,6 +4638,172 @@ class RelayHandler(_AdminHandler):
         dropped = self._drop_other_sessions(user.user_id)
         self._send_json(200, {"ok": True, "revoked_sessions": dropped})
 
+    _PROTOCOL_ENDPOINT_TYPES = {
+        "openai-chat": "openai",
+        "openai-responses": "openai-response",
+        "anthropic-messages": "anthropic",
+        "gemini-api": "gemini",
+    }
+    _ENDPOINT_PATHS = {
+        "openai": "/v1/chat/completions",
+        "openai-response": "/v1/responses",
+        "anthropic": "/v1/messages",
+        "gemini": "/v1beta/models/{model}:generateContent",
+    }
+
+    def _public_pricing(self) -> None:
+        """GET /api/pricing：对标 new-api 的公开价目表（默认关闭，features.pricing_enabled）。
+
+        只暴露对外售价与模型能力，不含上游地址/渠道/成本。除 new-api 标准字段
+        （model_name / quota_type / model_ratio / model_price / completion_ratio /
+        enable_groups / supported_endpoint_types）外，附加本站扩展字段：
+        unit/unit_price（按页/千字符/小时计费的模型）、long_context（长上下文阶梯）、
+        description（模型介绍）、group_prices（逐组实际售价）。公开只读，不需要凭证。
+        """
+        if not features_module.pricing_enabled(paths.features_path()):
+            self._error(404, "pricing API 未开放（管理面可开启）", "not_found_error")
+            return
+        pool = self.users.pool if self.users else None
+        keys = list(getattr(getattr(self.router, "pool", None), "keys", []) or [])
+        groups = dict(getattr(pool, "groups", {}) or {}) or {"default": 1.0}
+        group_order = list(groups)
+
+        model_groups: dict[str, list[str]] = {}
+        supported: dict[str, list[str]] = {}
+        for key in keys:
+            gname = str(getattr(key, "group", "") or "")
+            for m in (getattr(key, "models", ()) or ()):
+                m = str(m)
+                if not m:
+                    continue
+                bucket = model_groups.setdefault(m, [])
+                if gname and gname not in bucket:
+                    bucket.append(gname)
+                eps = supported.setdefault(m, [])
+                proto = str(getattr(key, "protocol", "") or "")
+                mp = getattr(key, "model_protocols", None) or {}
+                if mp:
+                    plist = [proto] + list(mp.get(m, ()))
+                else:
+                    plist = [proto] + list(getattr(key, "protocols", ()) or ())
+                for proto_name in plist:
+                    ep = self._PROTOCOL_ENDPOINT_TYPES.get(proto_name)
+                    if ep and ep not in eps:
+                        eps.append(ep)
+
+        models_order = list(model_groups)
+        if pool is not None:
+            for m in (getattr(pool, "model_prices", {}) or {}):
+                if m not in models_order:
+                    models_order.append(m)
+
+        data = []
+        vendor_names: list[str] = []
+        used_eps: set[str] = set()
+        site_in = float(getattr(pool, "price_in_per_1k", 0.0) or 0.0) if pool else 0.0
+        site_out = float(getattr(pool, "price_out_per_1k", 0.0) or 0.0) if pool else 0.0
+        for model in models_order:
+            gs = [g for g in group_order if g in (model_groups.get(model) or [])]
+            gs += [g for g in (model_groups.get(model) or []) if g not in gs]
+            if not gs:
+                gs = list(group_order)
+            spec: dict = {}
+            if pool is not None:
+                spec = (getattr(pool, "model_prices", {}) or {}).get(model) or {}
+            meta = pool.model_meta_for(model) if pool is not None else {}
+            unit = str(spec.get("unit") or "")
+            unit_price = float(spec.get("unit_price") or 0.0)
+            unit_tokens = float(spec.get("unit_tokens") or 0.0)
+            per_call = float(spec.get("per_call") or 0.0)
+            per_call_only = per_call > 0 and "in" not in spec and "out" not in spec
+            if unit and unit_price > 0 and unit_tokens > 0:
+                price_in = unit_price / unit_tokens
+                price_out = price_in
+                price_cache = 0.0
+            else:
+                price_in = float(spec.get("in", site_in))
+                price_out = float(spec.get("out", site_out))
+                price_cache = float(spec.get("cache_in", 0.0) or 0.0)
+            completion_ratio = round(price_out / price_in, 6) if price_in > 0 else 1
+            endpoint_types = supported.get(model) or ["openai"]
+            used_eps.update(endpoint_types)
+            vendor = str(meta.get("vendor") or self._vendor_of(model))
+            if vendor not in vendor_names:
+                vendor_names.append(vendor)
+            entry: dict = {
+                "model_name": model,
+                "quota_type": 1 if per_call_only else 0,
+                "model_ratio": 0 if per_call_only else round(price_in * 1000 / 2, 6),
+                "model_price": round(per_call, 6) if per_call_only else 0,
+                "completion_ratio": 0 if per_call_only else completion_ratio,
+                "owner_by": "",
+                "enable_groups": gs,
+                "supported_endpoint_types": endpoint_types,
+                "vendor": vendor,
+            }
+            if meta.get("intro"):
+                entry["description"] = meta["intro"]
+            if meta.get("tags"):
+                entry["tags"] = list(meta["tags"])
+            if unit:
+                entry["unit"] = unit
+                entry["unit_price"] = round(unit_price, 8)
+                entry["unit_tokens"] = unit_tokens
+            lc = spec.get("long_ctx")
+            if isinstance(lc, dict) and int(lc.get("threshold") or 0) > 0:
+                entry["long_context"] = {
+                    "threshold": int(lc["threshold"]),
+                    "input_multiplier": float(lc.get("in_mult") or 1.0),
+                    "output_multiplier": float(lc.get("out_mult") or 1.0),
+                }
+            group_prices: dict[str, dict] = {}
+            for g in gs:
+                mult = float(groups.get(g, 1.0))
+                if unit and unit_price > 0:
+                    group_prices[g] = {
+                        "unit": unit,
+                        "unit_price": round(unit_price * mult, 8),
+                    }
+                elif per_call_only:
+                    group_prices[g] = {
+                        "per_call": round(per_call * mult, 6),
+                    }
+                else:
+                    group_prices[g] = {
+                        "input_per_1m": round(price_in * mult * 1000, 6),
+                        "output_per_1m": round(price_out * mult * 1000, 6),
+                        "cache_read_per_1m": round(price_cache * mult * 1000, 6),
+                    }
+                    if isinstance(lc, dict) and int(lc.get("threshold") or 0) > 0:
+                        group_prices[g]["long_context"] = {
+                            "threshold": int(lc["threshold"]),
+                            "input_per_1m": round(
+                                price_in * float(lc.get("in_mult") or 1.0) * mult * 1000, 6
+                            ),
+                            "output_per_1m": round(
+                                price_out * float(lc.get("out_mult") or 1.0) * mult * 1000, 6
+                            ),
+                        }
+            entry["group_prices"] = group_prices
+            data.append(entry)
+
+        supported_endpoint = {
+            ep: {"path": self._ENDPOINT_PATHS[ep], "method": "POST"}
+            for ep in ("openai", "openai-response", "anthropic", "gemini")
+            if ep in used_eps
+        }
+        self._send_json(200, {
+            "success": True,
+            "data": data,
+            "group_ratio": {g: float(v) for g, v in groups.items()},
+            "usable_group": {g: g for g in groups},
+            "vendors": [{"id": v.lower(), "name": v, "label": v} for v in vendor_names],
+            "supported_endpoint": supported_endpoint,
+            "model_order": [m for m in models_order],
+            "time_rules": list(getattr(pool, "time_rules_raw", []) or []) if pool else [],
+            "pricing_version": int(time.time()),
+        })
+
     def _user_models_market(self) -> None:
         """用户侧模型广场：我能不能用、多少钱、最近表现如何。
 
@@ -4556,9 +4826,67 @@ class RelayHandler(_AdminHandler):
 
         pool = self.users.pool if self.users else None
         mult = pool.multiplier_for(user) if pool else 1.0
-        now_mult = pool.time_multiplier() if pool else 1.0
-        price_in = (pool.price_in_per_1k if pool else 0.0) * mult * now_mult
-        price_out = (pool.price_out_per_1k if pool else 0.0) * mult * now_mult
+        now_ts = time.time()
+
+        # 按模型单价（命中 model_prices 用模型价，否则回退站点价），并叠加
+        # 该模型自己的分时倍率——DeepSeek 峰谷只影响 DeepSeek，不波及别家。
+        def _model_rate(model: str) -> dict:
+            empty = {
+                "in": 0.0, "out": 0.0, "tm": 1.0, "cache": 0.0, "call": 0.0,
+                "unit": "", "unit_price": 0.0, "unit_tokens": 0.0, "long_ctx": None,
+            }
+            if pool is None:
+                return empty
+            spec = (getattr(pool, "model_prices", None) or {}).get(model) or {}
+            tmult = pool.time_multiplier(now_ts, model=model)
+            unit = str(spec.get("unit") or "")
+            if unit:
+                # 按页/按字符/按小时模型：单价就是单位价，默认不分时
+                tmult = 1.0 if spec.get("no_time", True) else tmult
+                return {
+                    **empty,
+                    "tm": tmult,
+                    "unit": unit,
+                    "unit_price": float(spec.get("unit_price") or 0.0) * mult * tmult,
+                    "unit_tokens": float(spec.get("unit_tokens") or 0.0),
+                }
+            per_call_only = "per_call" in spec and "in" not in spec and "out" not in spec
+            if per_call_only:
+                base_in = base_out = base_cache = 0.0
+            else:
+                base_in = float(spec.get("in", pool.price_in_per_1k))
+                base_out = float(spec.get("out", pool.price_out_per_1k))
+                cache_raw = spec.get("cache_in")
+                if cache_raw is not None:
+                    base_cache = float(cache_raw)
+                elif getattr(pool, "cache_read_price_per_1k", None) is not None:
+                    base_cache = float(pool.cache_read_price_per_1k)
+                else:
+                    base_cache = base_in * float(getattr(pool, "cache_read_ratio", 0.1) or 0.0)
+            per_call = float(spec.get("per_call", 0.0) or 0.0)
+            long_ctx = None
+            lc = spec.get("long_ctx")
+            if isinstance(lc, dict) and int(lc.get("threshold") or 0) > 0:
+                in_mult = float(lc.get("in_mult") or 1.0)
+                out_mult = float(lc.get("out_mult") or 1.0)
+                long_ctx = {
+                    "threshold": int(lc["threshold"]),
+                    "in_mult": in_mult,
+                    "out_mult": out_mult,
+                    "price_in_per_1m": round(base_in * in_mult * mult * tmult * 1000, 4),
+                    "price_out_per_1m": round(base_out * out_mult * mult * tmult * 1000, 4),
+                }
+            return {
+                "in": base_in * mult * tmult,
+                "out": base_out * mult * tmult,
+                "tm": tmult,
+                "cache": base_cache * mult * tmult,
+                "call": per_call * mult * tmult,
+                "unit": "",
+                "unit_price": 0.0,
+                "unit_tokens": 0.0,
+                "long_ctx": long_ctx,
+            }
 
         models = self._panel_models(user)
         # 冷却状态：直接看渠道池里还有没有「启用 + 未冷却 + 支持该模型」的 key。
@@ -4619,12 +4947,24 @@ class RelayHandler(_AdminHandler):
                 stats, scope = _stats(site_rows), "site"
             else:
                 stats, scope = {"calls": 0, "ok_rate": 0.0, "speed": 0.0}, "none"
+            rate = _model_rate(m)
+            meta = pool.model_meta_for(m) if pool is not None else {}
             out.append({
                 "model": m,
                 "warm": warm.get(m, True),
-                "price_in_per_1m": round(price_in * 1000, 4),
-                "price_out_per_1m": round(price_out * 1000, 4),
-                "peak_now": now_mult > 1.0,
+                "price_in_per_1m": round(rate["in"] * 1000, 4),
+                "price_out_per_1m": round(rate["out"] * 1000, 4),
+                "price_cache_per_1m": round(rate["cache"] * 1000, 4),
+                "per_call": round(rate["call"], 6),
+                "unit": rate["unit"],
+                "unit_price": round(rate["unit_price"], 8),
+                "unit_tokens": rate["unit_tokens"],
+                "long_ctx": rate["long_ctx"],
+                "intro": str(meta.get("intro") or ""),
+                "vendor": str(meta.get("vendor") or self._vendor_of(m)),
+                "peak_now": rate["tm"] > 1.0,
+                "off_peak": rate["tm"] < 1.0,
+                "time_multiplier": round(rate["tm"], 4),
                 "group_multiplier": mult,
                 **stats,
                 "scope": scope,
@@ -4634,7 +4974,8 @@ class RelayHandler(_AdminHandler):
             "days": days,
             "group": getattr(user, "group", "default"),
             "group_multiplier": mult,
-            "peak_now": now_mult > 1.0,
+            "peak_now": any(m["peak_now"] for m in out),
+            "off_peak": any(m["off_peak"] for m in out),
             "models": out,
         })
 
@@ -4776,6 +5117,17 @@ class RelayHandler(_AdminHandler):
 
         names = {token_label(t) for t in self._own_tokens(user)}
         if not names:
+            if want_csv:
+                # 导出必须是 CSV 文件：即使没有令牌也回带表头的空文件，
+                # 不能回 JSON（浏览器一打开就成了「导出变成网页」）。
+                raw = "时间,模型,结果,输入tokens,输出tokens,缓存读,耗时ms,扣点\r\n".encode("utf-8-sig")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="usage.csv"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             self._send_json(200, {"ok": True, "entries": [], "total": 0, "models": []})
             return
         cutoff = time.time() - days * 86400
@@ -4798,6 +5150,13 @@ class RelayHandler(_AdminHandler):
                 continue
             entries.append(e)
         entries = entries[-limit:]
+        # 对下游匿名：上游渠道名、上游成本、令牌/用户等内部字段只在管理面出现，
+        # 用户日志只留「我的用量」（模型、结果、tokens、耗时、扣点）。
+        public_fields = (
+            "ts", "model", "ok", "stream", "status", "tokens_in", "tokens_out",
+            "cache_read", "latency_ms", "cost", "cancelled",
+        )
+        entries = [{k: e.get(k) for k in public_fields if k in e} for e in entries]
         models = sorted({str(e.get("model") or "") for e in entries if e.get("model")})
 
         if want_csv:
@@ -4806,15 +5165,15 @@ class RelayHandler(_AdminHandler):
 
             buf = _io.StringIO()
             writer = _csv.writer(buf)
-            writer.writerow(["时间", "模型", "渠道", "结果", "输入tokens", "输出tokens", "缓存读", "耗时ms", "扣点"])
+            writer.writerow(["时间", "模型", "结果", "输入tokens", "输出tokens", "缓存读", "耗时ms", "扣点"])
             for e in entries:
                 writer.writerow([
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(e.get("ts") or 0))),
-                    e.get("model", ""), e.get("channel", ""),
+                    e.get("model", ""),
                     "成功" if e.get("ok") else "失败",
                     int(e.get("tokens_in") or 0), int(e.get("tokens_out") or 0),
-                    int(e.get("cache_read") or 0), int(e.get("latency_ms") or 0),
-                    int(e.get("cost") or 0),
+                    int(e.get("cache_read") or 0), round(float(e.get("latency_ms") or 0)),
+                    f"{float(e.get('cost') or 0):.8f}".rstrip("0").rstrip(".") or "0",
                 ])
             raw = buf.getvalue().encode("utf-8-sig")   # BOM：Excel 打开中文不乱码
             self.send_response(200)
@@ -6198,6 +6557,14 @@ class RelayHandler(_AdminHandler):
                     pre = est_cost
 
             try:
+                # 下游方言 → 优先用上游原生协议出站（多协议渠道零翻译直通；
+                # 不支持的模型仍走主协议翻译，不改变既有路径）。
+                prefer_protocol = {
+                    "anthropic": "anthropic-messages",
+                    "openai": "openai-chat",
+                    "responses": "openai-responses",
+                    "gemini": "gemini-api",
+                }.get(dialect, "")
                 outcome = router.relay(
                     model, body, streaming, trace_headers=trace_headers, fp=fp,
                     group=(getattr(identity, "channel_group", "") or None),
@@ -6208,6 +6575,7 @@ class RelayHandler(_AdminHandler):
                         or getattr(identity, "name", "")
                         or "anonymous"
                     ),
+                    prefer_protocol=prefer_protocol,
                 )
             except TypeError as exc:
                 # 第三方路由器（测试/扩展）可能还是旧签名：不认 trace 参数就退回旧调用

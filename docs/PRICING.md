@@ -140,3 +140,29 @@ new-api 用 `model_ratio`（相对基准价的倍率）+ `completion_ratio` + �
 
 只填下游 → 报表里成本恒 0（利润全是假的）；只填上游 → 无法按模型定价，
 贵模型等于被补贴。**新接一个渠道时，两处都要过一遍。**
+
+## 模型级扩展：单位计价、长上下文阶梯、按次、模型文案
+
+`users.json` 的 `model_prices`（及管理面模型报价）里每个模型可声明：
+
+| 形态 | 字段 | 计费语义 |
+|------|------|----------|
+| token 计价 | `in` / `out` / `cache_in` / `per_call` | 每 1k token 单价（点/元）；`per_call` 按次 |
+| 单位计价 | `unit` = `page` / `1k_chars` / `hour` / `second`，`unit_price`（元/单位），`unit_tokens`（1 单位折算 token 数，用于和 usage 对账） | 按页 / 千字符 / 小时计价，**默认不分时**（`no_time: false` 才叠加分时倍率）。`cost_of(..., units=N)` 可直接给单位数 |
+| 长上下文阶梯 | `long_ctx: {threshold, in_mult, out_mult}` | 输入 token ≥ threshold 时**整条请求重算**：输入侧（含缓存读/写）乘 `in_mult`，输出侧乘 `out_mult`；阈值以下按短价 |
+| 模型文案 | `users.json` 的 `model_meta: {model: {intro, vendor, tags}}` | 只做展示：用户模型广场卡片、管理面模型页、`/api/pricing` 的 `description` |
+
+上游成本侧（`pool.json`）也支持模型级 `model_prices[model]`：`in/out/cache_read/cache_write/per_call/long_ctx`，以及
+模型级峰谷 `peak: {hours, days, multiplier}`（配合渠道 `peak_timezone`），避免同渠道里只有部分模型分时却波及全渠道。
+
+## 对外价目接口 `GET /api/pricing`
+
+对标 new-api 的公开价目表，**默认关闭**（`features.json` 的 `pricing_enabled`，管理面「账单」页开关）：
+
+- 返回 new-api 标准字段：`success` / `data[]`（`model_name` / `quota_type` / `model_ratio` / `model_price` /
+  `completion_ratio` / `enable_groups` / `supported_endpoint_types`）/ `group_ratio` / `usable_group` / `vendors` /
+  `supported_endpoint` / `model_order` / `pricing_version`。
+- 本站扩展字段：`unit` / `unit_price` / `unit_tokens`（按页/千字符/小时计价的模型）、`long_context`
+  （`threshold` / `input_multiplier` / `output_multiplier`）、`description`（模型介绍）、`group_prices`（逐组实际售价）、
+  顶层 `time_rules`（分时规则）。
+- 只包含对外售价与能力，不包含渠道/成本信息；关闭时返回 404。

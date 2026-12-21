@@ -92,8 +92,8 @@ def test_prefer_protocol_reorders_candidates_without_excluding(tmp_path: Path) -
 def _user_file(tmp_path: Path) -> Path:
     path = tmp_path / "users.json"
     pool = UserPool.load(path)
-    if pool.find_by_name("wmzz") is None:
-        pool.register("wmzz", "password-123")
+    if pool.find_by_name("alice") is None:
+        pool.register("alice", "password-123")
         pool.save(path)
     return path
 

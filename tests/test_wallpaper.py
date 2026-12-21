@@ -94,3 +94,27 @@ def test_admin_exposes_fit_option(tmp_path, monkeypatch):
     src = admin_mod.PAGE_HTML + Path(admin_mod.__file__).read_text(encoding="utf-8")
     assert "bg_fit" in src
     assert "cover / contain" in src
+
+def test_mobile_background_used_below_768px():
+    """移动端专用图：只在窄屏生效；非法地址必须被清洗掉（同样是 CSS 注入面）。"""
+    wp = wallpaper.normalize({
+        "bg_image": "https://p/d.webp",
+        "bg_image_mobile": "https://p/m.webp",
+    })
+    assert wp["mobile_image"] == "https://p/m.webp"
+    css = wallpaper.body_css({
+        "bg_image": "https://p/d.webp",
+        "bg_image_mobile": "https://p/m.webp",
+    })
+    assert "url('https://p/d.webp')" in css
+    assert css.startswith("body{")             # body 声明必须包在 body{} 里
+    assert "}@media (max-width:768px)" in css  # 媒体查询在 body{} 外面（嵌套会失效）
+    assert "url('https://p/m.webp')" in css
+    bad = wallpaper.normalize({"bg_image_mobile": "https://p/m.webp');x=1"})
+    assert bad["mobile_image"] == ""
+    assert "@media (max-width:768px)" not in wallpaper.body_css(
+        {"bg_image_mobile": "javascript:alert(1)"}
+    )
+    # 只配移动端图也要输出对应的媒体查询
+    only_mobile = wallpaper.body_css({"bg_image_mobile": "https://p/m.webp"})
+    assert "@media (max-width:768px)" in only_mobile and "https://p/m.webp" in only_mobile

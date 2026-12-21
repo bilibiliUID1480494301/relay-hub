@@ -446,7 +446,7 @@ def test_usage_logs_csv_export(panel_relay) -> None:
     with urllib.request.urlopen(request, timeout=10) as resp:
         raw = resp.read().decode("utf-8-sig")
         assert resp.headers["Content-Type"].startswith("text/csv")
-    assert raw.splitlines()[0].startswith("时间,模型,渠道")
+    assert raw.splitlines()[0] == "时间,模型,结果,输入tokens,输出tokens,缓存读,耗时ms,扣点"
 
 
 def test_model_market_shows_my_price_and_marks_warm(panel_relay) -> None:
@@ -481,3 +481,107 @@ def test_leaderboard_aggregates_without_leaking_users(panel_relay) -> None:
             assert set(m) >= {"model", "vendor", "calls", "tokens", "ok_rate", "speed"}
         dumped = json.dumps(body, ensure_ascii=False)
         assert "quin" not in dumped and "user-quin" not in dumped
+
+def test_user_logs_hide_upstream_channel_and_cost(tmp_path: Path) -> None:
+    """用户侧日志/导出只给用量，不暴露上游渠道名与上游成本（上游匿名）。"""
+    from relayhub.gateway import reqlog
+    from relayhub.gateway.tokens import DownstreamToken, TokenPool, TokenStore
+    from relayhub.gateway.users import User
+
+    users_path = tmp_path / "users.json"
+    UserPool(users=[User(user_id="u1", username="frank",
+                         password_hash=hash_password("password8"), quota=100.0)]).save(users_path)
+    tokens_path = tmp_path / "tokens.json"
+    TokenPool([DownstreamToken(token_id="tid1111", name="mykey", token="rh_abc",
+                               user_id="u1")]).save(tokens_path)
+    log_path = tmp_path / "requests.jsonl"
+    reqlog.record(
+        log_path, token="mykey#1111", user="frank", model="glm-5.3", ok=True,
+        tokens_in=120, tokens_out=30, cache_read=20, cost=2.0,
+        upstream_cost=1.0, channel="LinkCloud 正规上游（OpenAI 兼容）",
+        latency_ms=321.5,
+    )
+    server = RelayServer(
+        ("127.0.0.1", 0), demo_router(), api_key=None, event_delay=0.0,
+        users=UserStore(users_path), tokens=TokenStore(tokens_path),
+        request_log=log_path,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, body, headers = _call(server.base_url, "/api/auth/login",
+                                      {"username": "frank", "password": "password8"})
+        assert status == 200 and body["ok"]
+        sid = (headers.get("Set-Cookie") or "").split("rh_session=")[1].split(";")[0]
+        status, logs, _ = _call(server.base_url, "/api/user/logs?days=7", cookie=sid)
+        assert status == 200 and logs["ok"] and len(logs["entries"]) == 1
+        dumped = json.dumps(logs, ensure_ascii=False)
+        assert "LinkCloud" not in dumped
+        assert "upstream_cost" not in dumped and "channel" not in dumped
+        entry = logs["entries"][0]
+        assert entry["model"] == "glm-5.3" and entry["tokens_in"] == 120
+        assert entry["cost"] == 2.0
+
+        request = urllib.request.Request(f"{server.base_url}/api/user/logs?days=7&format=csv")
+        request.add_header("Cookie", f"rh_session={sid}")
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            raw = resp.read().decode("utf-8-sig")
+        assert raw.splitlines()[0] == "时间,模型,结果,输入tokens,输出tokens,缓存读,耗时ms,扣点"
+        assert "LinkCloud" not in raw
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_model_market_uses_per_model_price_and_time_discount(tmp_path: Path) -> None:
+    """模型广场展示按模型单价 + 分组倍率 + 该模型分时倍率（含缓存读价）。"""
+    import relayhub.paths as paths
+    from relayhub.gateway.tokens import TokenStore
+
+    original = paths.users_path
+    paths.users_path = lambda: tmp_path / "users.json"
+    store = UserStore(tmp_path / "users.json")
+    store.mutate(lambda p: setattr(p, "allow_register", True))
+    server = RelayServer(
+        ("127.0.0.1", 0), demo_router(), api_key=None, event_delay=0.0,
+        users=store, tokens=TokenStore(tmp_path / "tokens.json"),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _, _, headers = _call(server.base_url, "/api/auth/register",
+                              {"username": "gina", "password": "password8"})
+        sid = (headers.get("Set-Cookie") or "").split("rh_session=")[1].split(";")[0]
+
+        def setup(pool):
+            pool.groups = {"0.5": 0.5}
+            pool.model_prices = {"glm-5.2": {"in": 0.002, "out": 0.008, "cache_in": 0.0002}}
+            pool.time_rules_raw = [
+                {"models": ["glm-5.2"], "days": "*", "hours": "*", "multiplier": 0.5},
+            ]
+            pool.time_rules = __import__("relayhub.gateway.timerules", fromlist=["compile_rules"]).compile_rules(pool.time_rules_raw)
+            for u in pool.users:
+                u.group = "0.5"
+
+        store.mutate(setup)
+        status, body, _ = _call(server.base_url, "/api/user/models?days=7", cookie=sid)
+        assert status == 200 and body["ok"]
+        by_model = {m["model"]: m for m in body["models"]}
+        glm = by_model["glm-5.2"]
+        # 2.0 元/百万 × 0.5 分组 × 0.5 闲时 = 0.5；输出 8 × 0.5 × 0.5 = 2.0
+        assert glm["price_in_per_1m"] == 0.5
+        assert glm["price_out_per_1m"] == 2.0
+        # 缓存读 0.2 元/百万 × 0.5 分组 × 0.5 闲时 = 0.05
+        assert glm["price_cache_per_1m"] == 0.05
+        assert glm["time_multiplier"] == 0.5 and glm["off_peak"] is True
+        # 未配 model_prices / 分时的模型走站点回退价且不被 glm 的分时拖累
+        other = by_model["deepseek-v4-pro"]
+        assert other["time_multiplier"] == 1.0 and other["off_peak"] is False
+        assert body["group"] == "0.5" and body["group_multiplier"] == 0.5
+        assert body["off_peak"] is True and body["peak_now"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        paths.users_path = original

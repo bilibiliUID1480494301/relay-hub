@@ -39,6 +39,7 @@ from . import pairing as pairing_module
 from . import pluginlogs as pluginlogs_module
 from . import policy as policy_module
 from . import reqlog as reqlog_module
+from . import serverstat as serverstat_module
 from . import toip as toip_module
 from .conformance import main as conformance_main, Probe
 from .pool import (
@@ -441,6 +442,14 @@ def _cmd_serve(argv: list[str]) -> int:
         )
         health_thread.start()
         print(f"健康探测：每 {args.health_interval:g}s TCP 探测各渠道（失败计连败，恢复清 err 冷却）。")
+    # 运行态登记：记下本次启动时间与「上次服务中断时间」（上次心跳最后时刻），
+    # 并起心跳线程每 30s 更新 last_seen；管理面「服务器状态」据此展示。
+    try:
+        serverstat_module.start_runtime(
+            paths.relayhub_home(), getattr(server, "started_at", None) or time.time()
+        )
+    except OSError:
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

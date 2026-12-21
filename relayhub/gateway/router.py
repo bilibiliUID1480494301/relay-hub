@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import upstream
-from .pool import KeyPool, UpstreamKey, key_speaks
+from .pool import KeyPool, UpstreamKey, key_speaks, key_speaks_model
 from .pool import (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI_CHAT,
                    PROTOCOL_OPENAI_RESPONSES, PROTOCOL_PASSTHROUGH)
 from .upstream import UpstreamError, call_embeddings
@@ -269,11 +269,12 @@ class KeyPoolRouter:
                 status=503 if declared else 404,
             )
         if prefer_protocol:
-            # 设备协议偏好（客户端设备档案可设协议）：**稳定分区**——会这门方言的排前面，
+            # 协议偏好（下游方言）：**稳定分区**——该模型会说这门方言的排前面，
             # 不会的垫底但不剔除（翻译管线兜底），各组内顺序保持 candidates
-            # 原有的 priority/策略排序不变。
-            speaking = [k for k in candidates if key_speaks(k, prefer_protocol)]
-            others = [k for k in candidates if not key_speaks(k, prefer_protocol)]
+            # 原有的 priority/策略排序不变。按模型判定（多协议上游里 OCR/TTS
+            # 只收 openai，不能被排到 anthropic 原生列表里去）。
+            speaking = [k for k in candidates if key_speaks_model(k, prefer_protocol, model)]
+            others = [k for k in candidates if not key_speaks_model(k, prefer_protocol, model)]
             candidates = speaking + others
 
         attempts: list[str] = []
@@ -296,8 +297,12 @@ class KeyPoolRouter:
                 attempts.append(key.label if attempt == 0 else f"{key.label}#{attempt + 1}")
                 try:
                     if stream:
-                        return self._relay_stream(key, model, payload, attempts, trace_headers)
-                    return self._relay_once(key, model, payload, attempts, trace_headers)
+                        return self._relay_stream(
+                            key, model, payload, attempts, trace_headers, prefer_protocol
+                        )
+                    return self._relay_once(
+                        key, model, payload, attempts, trace_headers, prefer_protocol
+                    )
                 except UpstreamError as exc:
                     last = exc
                     self.pool.report_failure(key, exc, trip=exc.retryable)
@@ -334,11 +339,11 @@ class KeyPoolRouter:
         candidates = [
             key
             for key in self.pool.candidates(model)
-            # embeddings 只有 OpenAI 协议形态：会说 openai-chat 的渠道才可参与
+            # embeddings 只有 OpenAI 协议形态：该模型会说 openai-chat 的渠道才可参与
             # （含声明了附加协议 openai-chat 的多协议渠道）。纯 anthropic 与
             # gemini-api 渠道跳过——gemini 的向量接口是 embedContent，形态不同，
             # 旧逻辑把它放进候选只会白打一次 401/404 还误触熔断。
-            if key_speaks(key, PROTOCOL_OPENAI_CHAT)
+            if key_speaks_model(key, PROTOCOL_OPENAI_CHAT, model)
         ]
         if not candidates:
             declared = any(key.supports(model) for key in self.pool.keys)
@@ -379,13 +384,14 @@ class KeyPoolRouter:
         丢了，再想直连也没东西可直连。
         """
         for key in self.pool.keys:
-            if getattr(key, "protocol", "") != PROTOCOL_OPENAI_RESPONSES:
+            # 主协议或模型级附加协议声明了 openai-responses 都算
+            if not key_speaks_model(key, PROTOCOL_OPENAI_RESPONSES, model):
                 continue
             if not key.enabled or key.cooling_down_for(time.time()) > 0:
                 continue
             if group and key.group != group:
                 continue
-            if key.models and model not in key.models:
+            if not key.supports(model):
                 continue
             return key
         return None
@@ -413,11 +419,13 @@ class KeyPoolRouter:
         payload: dict[str, Any],
         attempts: list[str],
         trace_headers: dict[str, str] | None = None,
+        prefer_protocol: str = "",
     ) -> RelayOutcome:
         # 模型映射：客户端发对外名，上游收真名
         upstream_model = key.map_to_upstream(model)
         reply = upstream.call_once(
-            key, {**payload, "model": upstream_model}, self.timeout, trace_headers=trace_headers
+            key, {**payload, "model": upstream_model}, self.timeout,
+            trace_headers=trace_headers, wanted_protocol=prefer_protocol,
         )
         self.pool.report_success(
             key, reply.tokens_in, reply.tokens_out, reply.cache_read, reply.cache_creation
@@ -437,6 +445,7 @@ class KeyPoolRouter:
         payload: dict[str, Any],
         attempts: list[str],
         trace_headers: dict[str, str] | None = None,
+        prefer_protocol: str = "",
     ) -> RelayOutcome:
         sink = _TokenSink()
         upstream_model = key.map_to_upstream(model)
@@ -446,6 +455,7 @@ class KeyPoolRouter:
             self.stream_timeout,
             on_usage=sink,
             trace_headers=trace_headers,
+            wanted_protocol=prefer_protocol,
         )
         # peek 会真正发起连接并检查状态码；这一步失败才能安全地换 Key，
         # 因为此时我们还没向客户端写过任何字节。

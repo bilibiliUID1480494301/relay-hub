@@ -152,6 +152,8 @@ def record(
     *,
     ts: float | None = None,
     token: str = "-",
+    # 令牌所属的平台账号用户名：令牌名允许跨用户重名，日志要能直接按人看。
+    user: str = "",
     dialect: str = "",
     model: str = "",
     channel: str = "",
@@ -201,6 +203,8 @@ def record(
         "tokens_out": int(tokens_out),
         "latency_ms": round(float(latency_ms), 1),
     }
+    if user:
+        entry["user"] = str(user)
     if request_id:
         entry["req_id"] = request_id
     if ip:

@@ -49,6 +49,26 @@ def key_speaks(key: object, protocol: str) -> bool:
         return True
     return protocol in tuple(getattr(key, "protocols", ()) or ())
 
+
+def key_speaks_model(key: object, protocol: str, model: str | None = None) -> bool:
+    """按模型判断渠道是否支持 protocol。
+
+    同一个 new-api 上游里各模型的协议面并不一样（如 OCR/TTS 只收 openai，
+    GPT/Gemini 同时收 anthropic / gemini / openai-response）。`model_protocols`
+    声明了模型级附加协议后，按模型查表；没配模型级表（或旧序列化对象）
+    回落渠道级 `protocols`。配了表但模型没登记的按「只说主协议」处理——
+    宁可回落翻译，也不要把不支持方言的模型打到原生端点。
+    """
+    if protocol == getattr(key, "protocol", ""):
+        return True
+    table = getattr(key, "model_protocols", None) or {}
+    if table:
+        name = str(model or "").strip()
+        if not name or name not in table:
+            return False
+        return protocol in tuple(table.get(name) or ())
+    return protocol in tuple(getattr(key, "protocols", ()) or ())
+
 # 鉴权头模式：auto=按协议默认（anthropic→x-api-key，openai→Bearer）；
 # bearer=强制 Authorization: Bearer（部分上游要求 Bearer 而不是 x-api-key）。
 AUTH_MODE_AUTO = "auto"
@@ -153,27 +173,63 @@ class Usage:
         self.tokens_out += max(0, int(tokens_out))
 
 
-def _clean_model_costs(raw: object) -> dict[str, dict[str, float]]:
-    """清洗渠道级按模型成本：只留正数单价，键统一成 in/out/cache_read。
+def _clean_long_ctx_cost(raw: object) -> dict | None:
+    """长上下文阶梯（成本侧）：{threshold, in_mult, out_mult}，整条请求重算。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        threshold = int(raw.get("threshold") or 0)
+        in_mult = float(raw.get("in_mult", 1.0) or 1.0)
+        out_mult = float(raw.get("out_mult", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        return None
+    if threshold <= 0 or (in_mult <= 1.0 and out_mult <= 1.0):
+        return None
+    return {
+        "threshold": threshold,
+        "in_mult": max(1.0, in_mult),
+        "out_mult": max(1.0, out_mult),
+    }
+
+
+def _clean_model_costs(raw: object) -> dict[str, dict]:
+    """清洗渠道级按模型成本：正数单价 + 可选 per_call / 模型级长上下文阶梯。
 
     与用户侧 model_prices 同一套形状，但语义是**上游成本**，不是扣点。
+    支持键：in / out / cache_read / cache_write（元/1k token，正数），
+    per_call（元/次，按次模型），long_ctx（该模型专属的分档阈值与倍率）。
     """
-    out: dict[str, dict[str, float]] = {}
+    out: dict[str, dict] = {}
     if not isinstance(raw, dict):
         return out
     for model, spec in raw.items():
         name = str(model or "").strip()
         if not name or not isinstance(spec, dict):
             continue
-        cleaned: dict[str, float] = {}
-        for key in ("in", "out", "cache_read", "cache_write"):
+        cleaned: dict = {}
+        for key in ("in", "out", "cache_read", "cache_write", "per_call"):
             try:
                 value = float(spec.get(key) or 0.0)
             except (TypeError, ValueError):
                 continue
             if value > 0:
                 cleaned[key] = value
-        if cleaned:
+        long_ctx = _clean_long_ctx_cost(spec.get("long_ctx"))
+        if long_ctx:
+            cleaned["long_ctx"] = long_ctx
+        # 模型级峰谷（同一渠道里只有部分模型分时，如 DeepSeek 在混合 key 里）
+        peak = spec.get("peak")
+        if isinstance(peak, dict):
+            try:
+                hours = sorted({int(h) for h in (peak.get("hours") or []) if 0 <= int(h) <= 23})
+                days = sorted({int(d) for d in (peak.get("days") or []) if 1 <= int(d) <= 7})
+                mult = float(peak.get("multiplier") or 1.0)
+            except (TypeError, ValueError):
+                hours, days, mult = [], [], 1.0
+            if hours and mult > 1.0:
+                cleaned["peak"] = {"hours": hours, "days": days, "multiplier": mult}
+        if "in" in cleaned or "out" in cleaned or "cache_read" in cleaned \
+                or "cache_write" in cleaned or "per_call" in cleaned:
             out[name] = cleaned
     return out
 
@@ -191,6 +247,10 @@ class UpstreamKey:
     # 都按 speaks() 判定）。**只影响选路偏好，不改变出站翻译**——出站
     # 报文仍按主协议构造，翻译管线不动。空 = 只会说主协议。
     protocols: tuple[str, ...] = ()
+    # 按模型的附加协议（只列主协议外的）：{"model": ["anthropic-messages", ...]}。
+    # 同一渠道里各模型上游支持面不同（OCR/TTS 只收 openai，GPT/Gemini 多协议），
+    # 有这张表时按模型判定；未登记模型按「只说主协议」处理。
+    model_protocols: dict[str, tuple[str, ...]] = field(default_factory=dict)
     models: tuple[str, ...] = ()
     model_windows: dict[str, int] = field(default_factory=dict)
     # 模型映射（对标 new-api channel model_mapping）：对外名 → 上游真名。
@@ -224,6 +284,9 @@ class UpstreamKey:
     # 厂商的峰谷几乎都是「仅工作日」：DeepSeek 是周一至周五，忽略这一维会让
     # 周末按峰价记，成本直接翻倍。
     peak_days: list[int] = field(default_factory=list)
+    # 峰谷判定时区（如 "Asia/Shanghai"）。空 = 用进程本地时区（旧行为）；
+    # 容器里进程常是 UTC，跨时区厂商的峰谷会整体偏 8 小时，务必显式配。
+    peak_timezone: str = ""
     # 长上下文分档：输入 token 达到阈值后，整条请求按更高单价重算（OpenAI >272K 是
     # 输入 2×/输出 1.5×，Gemini >200K 是整体翻倍，xAI >200K 是 2×）。阈值 0 = 不分档。
     long_context_threshold: int = 0
@@ -269,6 +332,22 @@ class UpstreamKey:
         self.protocols = tuple(dict.fromkeys(
             p for p in self.protocols if p and p != self.protocol
         ))
+        normalised_model_protocols: dict[str, tuple[str, ...]] = {}
+        for model_name, plist in (self.model_protocols or {}).items():
+            mname = str(model_name or "").strip()
+            if not mname or not isinstance(plist, (list, tuple, set)):
+                continue
+            bad_model = [p for p in plist if p not in SUPPORTED_PROTOCOLS]
+            if bad_model:
+                raise PoolError(
+                    f"模型 {mname} 的附加协议 {bad_model} 不支持，可选 {SUPPORTED_PROTOCOLS}"
+                )
+            extras = tuple(dict.fromkeys(
+                str(p) for p in plist if p and p != self.protocol
+            ))
+            if extras:
+                normalised_model_protocols[mname] = extras
+        self.model_protocols = normalised_model_protocols
         if not self.base_url.strip():
             raise PoolError("base_url 不能为空")
         if self.weight < 1:
@@ -301,12 +380,27 @@ class UpstreamKey:
     def cooling_down_for(self, now: float) -> float:
         return max(0.0, self.disabled_until - now)
 
-    def long_context_multipliers(self, tokens_in: int) -> tuple[float, float]:
+    def long_context_multipliers(
+        self, tokens_in: int, model: str | None = None,
+    ) -> tuple[float, float]:
         """输入超过阈值时返回 (输入倍率, 输出倍率)，否则 (1, 1)。
 
         注意语义：厂商是**整条请求重算**（不只是超出部分），所以这里按总量乘。
         输入和输出分开给倍率，因为 OpenAI 是 2×/1.5×，不是统一倍数。
+
+        优先用模型级 `model_prices[model]["long_ctx"]`（同一渠道里 GPT 要翻档、
+        OCR/DeepSeek 不翻档）；没配模型级阶梯才用渠道级阈值。
         """
+        spec = self.model_prices.get(str(model or "").strip()) if model else None
+        long_ctx = spec.get("long_ctx") if isinstance(spec, dict) else None
+        if isinstance(long_ctx, dict):
+            threshold = int(long_ctx.get("threshold") or 0)
+            if threshold <= 0 or tokens_in < threshold:
+                return 1.0, 1.0
+            return (
+                max(1.0, float(long_ctx.get("in_mult") or 1.0)),
+                max(1.0, float(long_ctx.get("out_mult") or 1.0)),
+            )
         if self.long_context_threshold <= 0 or tokens_in < self.long_context_threshold:
             return 1.0, 1.0
         return (
@@ -314,16 +408,40 @@ class UpstreamKey:
             max(1.0, float(self.long_ctx_out_multiplier or 1.0)),
         )
 
-    def peak_multiplier_at(self, ts: float | None = None) -> float:
-        """按时间取峰时倍率。没配峰时、或 ts 缺失 → 1.0（不加价也不打折）。"""
-        if not self.peak_hours or self.peak_multiplier <= 1.0 or ts is None:
+    def peak_multiplier_at(self, ts: float | None = None, model: str | None = None) -> float:
+        """按时间取峰时倍率。没配峰时、或 ts 缺失 → 1.0（不加价也不打折）。
+
+        优先用模型级 `model_prices[model]["peak"]`（同一渠道里只有 DeepSeek 分时，
+        GPT/OCR 不该跟着峰谷翻倍）；没配才用渠道级峰时字段。
+        """
+        hours = self.peak_hours
+        days = self.peak_days
+        mult = float(self.peak_multiplier)
+        spec = self.model_prices.get(str(model or "").strip()) if model else None
+        peak = spec.get("peak") if isinstance(spec, dict) else None
+        if isinstance(peak, dict) and peak.get("hours"):
+            hours = list(peak.get("hours") or [])
+            days = list(peak.get("days") or [])
+            mult = float(peak.get("multiplier") or 1.0)
+        if not hours or mult <= 1.0 or ts is None:
             return 1.0
         local = time.localtime(ts)
-        if local.tm_hour not in set(self.peak_hours):
+        hour: int = local.tm_hour
+        wday: int = local.tm_wday
+        if self.peak_timezone:
+            try:
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+
+                stamp = datetime.fromtimestamp(ts, ZoneInfo(self.peak_timezone))
+                hour, wday = stamp.hour, stamp.weekday()
+            except Exception:  # noqa: BLE001 - 时区名写错不该让成本记账 500
+                pass
+        if hour not in set(hours):
             return 1.0
-        if self.peak_days and (local.tm_wday + 1) not in set(self.peak_days):
+        if days and (wday + 1) not in set(days):
             return 1.0   # 周末/非指定星期：按谷价
-        return float(self.peak_multiplier)
+        return mult
 
     def _model_prices(self, model: str | None) -> tuple[float, float, float]:
         """取 (输入价, 输出价, 缓存读价)：模型级优先，否则渠道级。"""
@@ -352,9 +470,11 @@ class UpstreamKey:
         if self.cost_multiplier <= 0:
             return 0
         price_in, price_out, price_cache = self._model_prices(model)
-        if not price_in and not price_out and not price_cache:
+        spec = self.model_prices.get(str(model or "").strip()) if model else None
+        per_call = float(spec.get("per_call") or 0.0) if isinstance(spec, dict) else 0.0
+        if not price_in and not price_out and not price_cache and per_call <= 0:
             return 0
-        in_mult, out_mult = self.long_context_multipliers(tokens_in)
+        in_mult, out_mult = self.long_context_multipliers(tokens_in, model=model)
         # 缓存命中那部分输入按缓存价算（上游本来就收得少）；没配缓存价就按输入价，
         # 宁可高估也不低估——低估会让超卖预警提前失效。
         cached = max(0, min(int(cache_read or 0), int(tokens_in or 0)))
@@ -364,10 +484,13 @@ class UpstreamKey:
             fresh_in / 1000.0 * price_in * in_mult
             + cached / 1000.0 * cache_price * in_mult
             + tokens_out / 1000.0 * price_out * out_mult
+            + per_call
         )
         if base <= 0:
             return 0
-        return max(1, math.ceil(base * self.cost_multiplier * self.peak_multiplier_at(ts)))
+        return max(1, math.ceil(
+            base * self.cost_multiplier * self.peak_multiplier_at(ts, model=model)
+        ))
 
     def upstream_cost_yuan(self, tokens_in: int, tokens_out: int,
                            ts: float | None = None, cache_read: int = 0,
@@ -378,9 +501,11 @@ class UpstreamKey:
         这里给的是**钱的原始值**，用于逐笔对账——取整之后就无法还原真实成本。
         """
         price_in, price_out, price_cache = self._model_prices(model)
-        if not price_in and not price_out and not price_cache:
+        spec = self.model_prices.get(str(model or "").strip()) if model else None
+        per_call = float(spec.get("per_call") or 0.0) if isinstance(spec, dict) else 0.0
+        if not price_in and not price_out and not price_cache and per_call <= 0:
             return money.ZERO
-        in_mult, out_mult = self.long_context_multipliers(tokens_in)
+        in_mult, out_mult = self.long_context_multipliers(tokens_in, model=model)
         cached = max(0, min(int(cache_read or 0), int(tokens_in or 0)))
         fresh_in = max(0, int(tokens_in or 0) - cached)
         cache_price = price_cache or price_in
@@ -388,8 +513,12 @@ class UpstreamKey:
             money.d(fresh_in) / money.d(1000) * money.d(price_in) * money.d(in_mult)
             + money.d(cached) / money.d(1000) * money.d(cache_price) * money.d(in_mult)
             + money.d(tokens_out) / money.d(1000) * money.d(price_out) * money.d(out_mult)
+            + money.d(per_call)
         )
-        return money.q9(base * money.d(self.cost_multiplier) * money.d(self.peak_multiplier_at(ts)))
+        return money.q9(
+            base * money.d(self.cost_multiplier)
+            * money.d(self.peak_multiplier_at(ts, model=model))
+        )
 
     # -- 序列化 ----------------------------------------------------------
 
@@ -397,6 +526,9 @@ class UpstreamKey:
         data = asdict(self)
         data["models"] = list(self.models)
         data["protocols"] = list(self.protocols)
+        data["model_protocols"] = {
+            m: list(plist) for m, plist in (self.model_protocols or {}).items()
+        }
         return data
 
     @classmethod
@@ -409,6 +541,11 @@ class UpstreamKey:
             api_key=str(raw.get("api_key", "")),
             protocol=str(raw.get("protocol", PROTOCOL_ANTHROPIC)),
             protocols=tuple(str(p) for p in (raw.get("protocols") or ())),
+            model_protocols={
+                str(m): tuple(str(p) for p in (plist or ()))
+                for m, plist in (raw.get("model_protocols") or {}).items()
+                if isinstance(plist, (list, tuple))
+            },
             models=tuple(raw.get("models") or ()),
             model_mapping={
                 str(k): str(v) for k, v in (raw.get("model_mapping") or {}).items()
@@ -423,6 +560,7 @@ class UpstreamKey:
             peak_hours=[int(h) for h in (raw.get("peak_hours") or []) if 0 <= int(h) <= 23],
             peak_multiplier=float(raw.get("peak_multiplier", 1.0) or 1.0),
             peak_days=[int(d) for d in (raw.get("peak_days") or []) if 1 <= int(d) <= 7],
+            peak_timezone=str(raw.get("peak_timezone") or ""),
             long_context_threshold=int(raw.get("long_context_threshold", 0) or 0),
             long_ctx_in_multiplier=float(raw.get("long_ctx_in_multiplier", 1.0) or 1.0),
             long_ctx_out_multiplier=float(raw.get("long_ctx_out_multiplier", 1.0) or 1.0),

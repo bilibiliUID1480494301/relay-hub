@@ -33,6 +33,55 @@ PBKDF2_ITERATIONS = 100_000
 # 这些字段是运行时状态，不参与指纹（quota 每请求都可能变，指纹变了就是每请求重载）
 _RUNTIME_ONLY_FIELDS = ("used",)
 
+# 非 token 计价模型的合法单位：页 / 千字符 / 小时 / 秒。
+# OCR 按页、TTS 按千字符、ASR 按小时——都不是 token，也不参与分时折扣。
+UNIT_NAMES = ("page", "1k_chars", "hour", "second")
+
+
+def _clean_long_ctx(raw: object) -> dict | None:
+    """清洗长上下文阶梯：{threshold, in_mult, out_mult}，语义是「整条请求重算」。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        threshold = int(raw.get("threshold") or 0)
+        in_mult = float(raw.get("in_mult", 1.0) or 1.0)
+        out_mult = float(raw.get("out_mult", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        return None
+    if threshold <= 0 or (in_mult <= 1.0 and out_mult <= 1.0):
+        return None
+    return {
+        "threshold": threshold,
+        "in_mult": max(1.0, in_mult),
+        "out_mult": max(1.0, out_mult),
+    }
+
+
+def _clean_model_meta(raw: object) -> dict[str, dict]:
+    """清洗模型文案/元信息：{model: {intro, vendor, tags}}。"""
+    out: dict[str, dict] = {}
+    if not isinstance(raw, dict):
+        return out
+    for name, meta in raw.items():
+        model = str(name or "").strip()
+        if not model or not isinstance(meta, dict):
+            continue
+        entry: dict = {}
+        intro = str(meta.get("intro") or "").strip()
+        if intro:
+            entry["intro"] = intro[:600]
+        vendor = str(meta.get("vendor") or "").strip()
+        if vendor:
+            entry["vendor"] = vendor[:60]
+        tags = meta.get("tags")
+        if isinstance(tags, (list, tuple)):
+            clean = [str(t).strip()[:24] for t in tags if str(t).strip()]
+            if clean:
+                entry["tags"] = clean[:8]
+        if entry:
+            out[model] = entry
+    return out
+
 
 class UserError(RuntimeError):
     """用户系统的配置或使用错误。"""
@@ -196,7 +245,8 @@ class UserPool:
         cache_write_price_per_1k: float | None = None,
         time_rules: list | None = None,
         peak_multiplier: float = 1.0,
-        model_prices: dict[str, dict[str, float]] | None = None,
+        model_prices: dict[str, dict] | None = None,
+        model_meta: dict[str, dict] | None = None,
     ) -> None:
         self.users: list[User] = list(users or [])
         self.allow_register = bool(allow_register)
@@ -226,22 +276,34 @@ class UserPool:
         }
         self.peak_multiplier = float(peak_multiplier)
         # 按模型分别定价：{model: {"in": 元/千token, "out": 元/千token,
-        #                          "cache_in": 可选缓存读单价}}。
+        #                          "cache_in": 可选缓存读单价, "per_call": 按次价,
+        #                          "unit"/"unit_price"/"unit_tokens": 非 token 单位价,
+        #                          "long_ctx": 长上下文阶梯}}。
         # 未命中的模型回退站点级 price_in/out_per_1k，保持向后兼容。
         self.model_prices = self._clean_model_prices(model_prices)
+        # 模型文案/元信息（介绍、厂商标识）：只做展示，不参与计费。
+        self.model_meta = _clean_model_meta(model_meta)
 
     @staticmethod
-    def _clean_model_prices(raw: dict | None) -> dict[str, dict[str, float]]:
-        """清洗 model_prices：只保留正数单价，剔除空模型名/非数字。"""
-        out: dict[str, dict[str, float]] = {}
+    def _clean_model_prices(raw: dict | None) -> dict[str, dict]:
+        """清洗 model_prices：正数单价 + 可选单位/长上下文/不分时开关。
+
+        条目形态分三类：
+          * token 计价：{"in", "out", "cache_in"(可选), "per_call"(可选)}
+          * 单位计价（OCR 按页 / TTS 按千字符 / ASR 按小时）：
+            {"unit", "unit_price", "unit_tokens"(1 单位折算 token 数), "no_time"(默认 True)}
+          * 长上下文阶梯（可与 token 计价叠加）：
+            {"long_ctx": {"threshold": 272000, "in_mult": 2.0, "out_mult": 1.5}}
+        """
+        out: dict[str, dict] = {}
         if not isinstance(raw, dict):
             return out
         for name, spec in raw.items():
             model = str(name or "").strip()
             if not model or not isinstance(spec, dict):
                 continue
-            entry: dict[str, float] = {}
-            for key in ("in", "out", "cache_in"):
+            entry: dict = {}
+            for key in ("in", "out", "cache_in", "per_call", "unit_price", "unit_tokens"):
                 if spec.get(key) is None:
                     continue
                 try:
@@ -250,9 +312,25 @@ class UserPool:
                     continue
                 if value >= 0:
                     entry[key] = value
-            if "in" in entry or "out" in entry:
+            unit = str(spec.get("unit") or "").strip().lower()
+            if unit and unit in UNIT_NAMES and entry.get("unit_price", 0) > 0 and entry.get("unit_tokens", 0) > 0:
+                entry["unit"] = unit
+                if "no_time" in spec:
+                    entry["no_time"] = bool(spec["no_time"])
+            else:
+                # 不完整的单位配置宁可丢掉，也不要把半截配置当 token 价算
+                entry.pop("unit_price", None)
+                entry.pop("unit_tokens", None)
+            long_ctx = _clean_long_ctx(spec.get("long_ctx"))
+            if long_ctx:
+                entry["long_ctx"] = long_ctx
+            if "in" in entry or "out" in entry or "per_call" in entry or "unit" in entry:
                 out[model] = entry
         return out
+
+    def model_meta_for(self, model: str | None) -> dict:
+        """模型文案/元信息（没配返回空 dict，调用方别当 None 用）。"""
+        return dict(self.model_meta.get(str(model or "").strip()) or {})
 
     @classmethod
     def load(cls, path: Path) -> "UserPool":
@@ -270,12 +348,15 @@ class UserPool:
             peak_hours=[int(h) for h in (raw.get("peak_hours") or []) if 0 <= int(h) <= 23],
             timezone=str(raw.get("timezone") or "Asia/Shanghai"),
             per_call=float(raw.get("per_call") or 0.0),
-            cache_read_ratio=float(raw.get("cache_read_ratio") or 0.1),
+            cache_read_ratio=(
+                0.1 if raw.get("cache_read_ratio") is None else float(raw["cache_read_ratio"])
+            ),
             cache_read_price_per_1k=raw.get("cache_read_price_per_1k"),
             cache_write_price_per_1k=raw.get("cache_write_price_per_1k"),
             time_rules=raw.get("time_rules") or [],
             peak_multiplier=float(raw.get("peak_multiplier", 1.0) or 1.0),
             model_prices=raw.get("model_prices"),
+            model_meta=raw.get("model_meta"),
         )
 
     def save(self, path: Path) -> None:
@@ -290,7 +371,16 @@ class UserPool:
             "groups": self.groups,
             "peak_hours": sorted(self.peak_hours),
             "peak_multiplier": self.peak_multiplier,
+            # 计费规则必须整份落盘：旧版 save 漏了 time_rules/timezone 等字段，
+            # 管理面一保存就把分时规则/时区/按次与缓存价静默清空。
+            "timezone": self.timezone,
+            "per_call": self.per_call,
+            "cache_read_ratio": self.cache_read_ratio,
+            "cache_read_price_per_1k": self.cache_read_price_per_1k,
+            "cache_write_price_per_1k": self.cache_write_price_per_1k,
+            "time_rules": self.time_rules_raw,
             "model_prices": self.model_prices,
+            "model_meta": self.model_meta,
             "users": [u.to_dict() for u in self.users],
         }
         write_json_atomic(path, payload)
@@ -318,11 +408,15 @@ class UserPool:
 
     def multiplier_for(self, user: User) -> float:
         return self.groups.get(user.group, 1.0)
-    def time_multiplier(self, ts: float | None = None) -> float:
-        """分时倍率：峰时（local hour ∈ peak_hours）返回 peak_multiplier，谷时恒 1.0。"""
+    def time_multiplier(self, ts: float | None = None, model: str | None = None) -> float:
+        """分时倍率：峰时（local hour ∈ peak_hours）返回 peak_multiplier，谷时恒 1.0。
+
+        `model` 传给规则表匹配按模型限定的规则（如只给 DeepSeek 的峰谷价）；
+        规则不带 models 时行为与旧版一致。
+        """
         # 规则表优先；没有规则才回落到旧的「峰时小时集合」
         if self.time_rules:
-            return timerules_module.multiplier_for(self.time_rules, ts, self.timezone)
+            return timerules_module.multiplier_for(self.time_rules, ts, self.timezone, model)
         if not self.peak_hours or self.peak_multiplier == 1.0:
             return 1.0
         # 按时区算峰谷：服务器常跑在 UTC，用本地时间会把峰谷整体错位
@@ -349,50 +443,90 @@ class UserPool:
         cache_write: int = 0,
         channel_cache_write_price: float | None = None,
         model: str | None = None,
+        units: float | None = None,
     ) -> float:
-        """按 tokens 折点 × 分组倍率 × 分时倍率，保留小数精确计费。额度 -1 不参与计费。
+        """按 tokens（或页/字符/小时等非 token 单位）折点 × 分组倍率 × 分时倍率，
+        保留小数精确计费。额度 -1 不参与计费。
 
         `cache_read` 是命中上游缓存的输入 token：这部分按 `cache_read_ratio`
         计价——上游本来就收得少，不折价等于对用户多收钱。
 
         `model` 命中 model_prices 时按该模型单价计费；未命中或未提供则回退
         站点级单价，保持向后兼容。
+
+        三种特殊形状（都在 spec 里声明，不写死模型名）：
+          * `unit`（page / 1k_chars / hour / second）：按单位计价；`units` 给了
+            就按它算，否则用 (in+out)/unit_tokens 从 token 用量折算。默认不分时
+            （`no_time` 显式 false 才叠分时倍率）。
+          * `long_ctx`：输入 token 达到 threshold 时**整条请求重算**——
+            输入侧（含缓存读/缓存写）乘 in_mult，输出侧乘 out_mult。
+          * `per_call`：按次固定价（可单独存在，也可叠加 token 费）。
         """
         if user.quota < 0:
             return 0
         # 模型级单价（命中即用，否则站点级）
         spec = self.model_prices.get(str(model or "").strip()) if model else None
-        price_in = float(spec.get("in", self.price_in_per_1k)) if spec else self.price_in_per_1k
-        price_out = float(spec.get("out", self.price_out_per_1k)) if spec else self.price_out_per_1k
+        unit = str((spec or {}).get("unit") or "")
+        unit_price = float((spec or {}).get("unit_price") or 0.0)
+        unit_tokens = float((spec or {}).get("unit_tokens") or 0.0)
+        if unit and unit_price > 0 and unit_tokens > 0:
+            if units is None:
+                units = (max(0, int(tokens_in or 0)) + max(0, int(tokens_out or 0))) / unit_tokens
+            base = max(0.0, float(units)) * unit_price
+            if base <= 0:
+                return 0.0
+            # 单位计费模型默认不分时：峰谷规则对按页/按字符没有意义
+            tmult = 1.0 if spec.get("no_time", True) else self.time_multiplier(ts, model=model)
+            value = base * self.multiplier_for(user) * tmult
+            return round(max(value, 0.00000001), 8)
+        per_call_only = bool(spec) and "per_call" in spec and "in" not in spec and "out" not in spec
+        if spec:
+            price_in = float(spec.get("in", 0.0 if per_call_only else self.price_in_per_1k))
+            price_out = float(spec.get("out", 0.0 if per_call_only else self.price_out_per_1k))
+        else:
+            price_in = self.price_in_per_1k
+            price_out = self.price_out_per_1k
+        model_per_call = float(spec.get("per_call", 0.0) or 0.0) if spec else 0.0
         # 渠道自带折价比例时优先用它：OpenAI 系渠道是 0.5，不是 0.1
         ratio = self.cache_read_ratio if channel_ratio is None else min(
             1.0, max(0.0, float(channel_ratio))
         )
         cached = max(0, min(int(cache_read or 0), tokens_in))
         # 缓存读绝对价优先级：渠道 > 模型 cache_in > 站点 > 比例折算
-        cache_price = channel_cache_price
-        if cache_price is None and spec and "cache_in" in spec:
-            cache_price = float(spec["cache_in"])
-        if cache_price is None:
-            cache_price = self.cache_read_price_per_1k
-        write_price = channel_cache_write_price
+        if per_call_only:
+            cache_price: float | None = 0.0
+        else:
+            cache_price = channel_cache_price
+            if cache_price is None and spec and "cache_in" in spec:
+                cache_price = float(spec["cache_in"])
+            if cache_price is None:
+                cache_price = self.cache_read_price_per_1k
+        write_price = 0.0 if per_call_only else channel_cache_write_price
         if write_price is None:
             write_price = self.cache_write_price_per_1k
         fresh_in = tokens_in - cached
+        # 长上下文阶梯：越过阈值整条请求重算（输入侧/输出侧各自倍率）
+        in_mult = out_mult = 1.0
+        long_ctx = (spec or {}).get("long_ctx")
+        if isinstance(long_ctx, dict) and int(long_ctx.get("threshold") or 0) > 0:
+            if tokens_in >= int(long_ctx["threshold"]):
+                in_mult = max(1.0, float(long_ctx.get("in_mult") or 1.0))
+                out_mult = max(1.0, float(long_ctx.get("out_mult") or 1.0))
         base = (
-            fresh_in / 1000.0 * price_in
-            + (cached / 1000.0 * cache_price if cache_price is not None
-               else cached / 1000.0 * price_in * ratio)
-            + (max(0, int(cache_write or 0)) / 1000.0 * write_price
+            fresh_in / 1000.0 * price_in * in_mult
+            + (cached / 1000.0 * cache_price * in_mult if cache_price is not None
+               else cached / 1000.0 * price_in * ratio * in_mult)
+            + (max(0, int(cache_write or 0)) / 1000.0 * write_price * in_mult
                if write_price is not None else 0.0)
-            + tokens_out / 1000.0 * price_out
+            + tokens_out / 1000.0 * price_out * out_mult
             + self.per_call
+            + model_per_call
         )
         if base <= 0:
             return 0.0
         # 小数精确计费：1 点 = 1 元，不再向上取整成整数。
         # 保留 8 位小数避免浮点尾差，极小正值兜底防止 0 成本薅羊毛。
-        value = base * self.multiplier_for(user) * self.time_multiplier(ts)
+        value = base * self.multiplier_for(user) * self.time_multiplier(ts, model=model)
         return round(max(value, 0.00000001), 8)
 
     def set_password(self, user_id: str, new_password: str) -> None:

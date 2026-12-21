@@ -57,9 +57,11 @@ python -c "import base64,os;print(base64.b32encode(os.urandom(20)).decode())"
 1. **上游 new-api 查询（仅管理员）**：填站点地址 + Key，查总额度 / 已用 / 剩余 / 单位 / 分组倍率；  
    另可按 `X-Oneapi-Request-Id` 查单次成本。密钥**只用于本次查询**：不落盘、不进审计。  
    实现见 `relayhub/gateway/newapi.py`；口径详见 [BILLING.md](BILLING.md)。
-2. **本站 billing 开关**：勾选「开放 billing 接口」后，下游可用自己的令牌访问  
-   `GET /v1/dashboard/billing/subscription` 与 `/usage`（默认**关闭**，改完下一请求生效）。  
-   开关落在 `<RELAYHUB_HOME>/features.json`（`billing_enabled`）。
+2. **本站 billing / pricing 开关**：勾选「开放 billing 接口」后，下游可用自己的令牌访问  
+   `GET /v1/dashboard/billing/subscription` 与 `/usage`；勾选「开放 /api/pricing 价目接口」后，  
+   可公开无凭证访问 `GET /api/pricing`（对标 new-api 的模型价目表，附加模型介绍、分组倍率、  
+   按页/按字符/长上下文计价字段）。两项默认**关闭**，改完下一请求生效。  
+   开关落在 `<RELAYHUB_HOME>/features.json`（`billing_enabled` / `pricing_enabled`）。
 
 ## 站点个性化命名
 
@@ -87,7 +89,7 @@ python -m relayhub.gateway users ls                    # 列出用户 / 角色 /
 - `GET /api/users` / `POST /api/users` / `PUT /api/users`：用户与计费规则（PUT 含 peak_hours / peak_multiplier）
 - `POST /api/codes`：兑换码批量生成 `{count, credits}`
 - `GET /login` → `POST /login`：会话 cookie（HttpOnly）
-- `GET/POST /api/features`：功能开关（`billing_enabled` 等）
+- `GET/POST /api/features`：功能开关（`billing_enabled` / `pricing_enabled`）
 - `POST /api/newapi`：查上游 new-api 余额 / 分组倍率（`{base_url, api_key, start_date, end_date}`）
 - `POST /api/newapi/cost`：按 `request_id`（`X-Oneapi-Request-Id`）查单次成本
 

@@ -1,4 +1,4 @@
-"""站点功能开关（目前只有 billing_enabled）。
+"""站点功能开关（billing_enabled / pricing_enabled）。
 
 存 `<home>/features.json`。管理面可开可关，数据面**每请求读取**这个小文件，
 所以开关改完下一请求即生效，不用重启网关。
@@ -17,6 +17,8 @@ from .atomicio import write_json_atomic
 DEFAULTS: dict[str, bool] = {
     # 对外提供 /v1/dashboard/billing/*（对标 new-api 的余额/用量查询）
     "billing_enabled": False,
+    # 对外公开 GET /api/pricing（对标 new-api 的模型价目接口；公开只读，无凭证）
+    "pricing_enabled": False,
 }
 
 _SCHEMA = 1
@@ -51,3 +53,7 @@ def save(path: Path, values: dict) -> dict[str, bool]:
 
 def billing_enabled(path: Path) -> bool:
     return bool(load(path).get("billing_enabled", False))
+
+
+def pricing_enabled(path: Path) -> bool:
+    return bool(load(path).get("pricing_enabled", False))

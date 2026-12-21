@@ -117,6 +117,8 @@ def normalize(config: dict[str, Any] | None) -> dict[str, Any]:
         "opacity": round(opacity, 2),
         "mode": mode,
         "images": images[:MAX_IMAGES],
+        # 移动端专用背景（竖屏/小屏 <=768px 时覆盖桌面图；空=沿用桌面图）
+        "mobile_image": clean_image(cfg.get("bg_image_mobile") or ""),
         "seconds": clamp_seconds(cfg.get("bg_rotate_seconds") or DEFAULT_SECONDS),
         "api_url": api_url,
         "api_key": clean_api_key(cfg.get("bg_api_key")),
@@ -200,25 +202,35 @@ def body_css(config: dict[str, Any] | None) -> str:
     if fit not in ("cover", "contain"):
         fit = "cover"
     color = str((config or {}).get("bg_color") or "")
-    css = ""
+    decls = ""
     import re as _re
     if _re.fullmatch(r"#[0-9a-fA-F]{3,8}", color):
-        css += f"background-color:{color};"
+        decls += f"background-color:{color};"
     image = wp["images"][0] if wp["images"] else ""
     if image:
-        css += f"background-image:url('{image}');"
+        decls += f"background-image:url('{image}');"
     if wp["mode"] != "static" or image:
-        css += (
+        decls += (
             f"background-size:{fit};background-repeat:no-repeat;"
             "background-attachment:fixed;background-position:center;"
         )
-    # 透明度：壁纸太抢眼时用它压淡。用 z-index:-1 的固定层盖在背景上，
-    # 不参与内容层叠，所以表格文字不受影响。
+    # 附加规则（必须在 body{...} 外面，否则会被当成嵌套声明整条作废）：
+    # 透明度层用 z-index:-1 的固定层盖在背景上，不参与内容层叠。
+    extra = ""
     if image and wp["opacity"] < 1.0:
         fade = round(1.0 - wp["opacity"], 2)
-        css += (
+        extra += (
             "body::after{content:\"\";position:fixed;inset:0;z-index:-1;pointer-events:none;"
             f"background:#f6f7f9;opacity:{fade};}}"
             "@media(prefers-color-scheme:dark){body::after{background:#101113}}"
         )
-    return css
+    mobile = wp.get("mobile_image") or ""
+    if mobile:
+        # 手机上用竖屏专用图；!important 压过轮换脚本写的内联 background-image
+        extra += (
+            "@media (max-width:768px){body{background-image:url('" + mobile + "') !important;"
+            "background-size:cover;background-repeat:no-repeat;"
+            "background-attachment:scroll;background-position:center top;}}"
+        )
+    css = ("body{" + decls + "}") if decls else ""
+    return css + extra

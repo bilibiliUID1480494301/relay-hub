@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hmac
 import json
 import sys
@@ -131,18 +132,35 @@ SESSION_TTL = 86400.0
 LOGIN_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>__SITE__ 管理面登录</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M9 23V9h5l9 9v5h-5l-9-9v9z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
- body{font-family:system-ui,sans-serif;display:flex;justify-content:center;padding-top:18vh;background:#111;color:#eee}
- form{background:#1c1c1e;padding:2rem 2.5rem;border-radius:12px;min-width:320px}
- h1{font-size:1.1rem;margin:0 0 1rem}
- input{width:100%;padding:.5rem;margin:.4rem 0 1rem;border-radius:8px;border:1px solid #444;background:#111;color:#eee;box-sizing:border-box}
- button{width:100%;padding:.55rem;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-size:1rem}
- .err{color:#f87171;min-height:1.2em;font-size:.85rem}
+ body{font-family:system-ui,sans-serif;margin:0;min-height:100vh;display:flex;align-items:center;
+ justify-content:flex-start;box-sizing:border-box;padding:24px clamp(20px,7vw,120px);
+ background:#0d141d;color:#eef}
+ form{background:rgba(15,22,32,.46);backdrop-filter:blur(16px) saturate(1.15);
+ -webkit-backdrop-filter:blur(16px) saturate(1.15);border:1px solid rgba(255,255,255,.16);
+ padding:2rem 2.2rem;border-radius:16px;min-width:300px;max-width:400px;width:100%;
+ box-sizing:border-box;box-shadow:0 18px 50px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.08)}
+ h1{font-size:1.1rem;margin:0 0 1rem;color:#fff}
+ form p{color:rgba(255,255,255,.7)!important}
+ label{font-size:.82rem;color:rgba(255,255,255,.82)}
+ input{width:100%;padding:.55rem .7rem;margin:.4rem 0 1rem;border-radius:9px;
+ border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;
+ box-sizing:border-box;outline:none}
+ input:focus{border-color:#5eead4;background:rgba(255,255,255,.13)}
+ button{width:100%;padding:.6rem;border:0;border-radius:9px;
+ background:linear-gradient(135deg,#2dd4bf,#3b82f6);color:#fff;font-size:1rem;font-weight:600;cursor:pointer}
+ button:hover{filter:brightness(1.06)}
+ .err{color:#fca5a5;min-height:1.2em;font-size:.85rem}
+ @media (max-width:768px){
+  body{align-items:flex-end;justify-content:center;padding:14px 12px 22px}
+  form{max-width:440px;padding:1.35rem 1.25rem;background:rgba(12,20,30,.52)}
+ }
 .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;margin-top:12px}
 .mcard{border:1px solid var(--line,#e5e7eb);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}
 .mhead{display:flex;align-items:center;gap:9px;min-width:0}
 .micon{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600;font-size:13px;flex:0 0 auto}
 .mname{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .msub{font-size:11.5px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mint{font-size:11.5px;line-height:1.55;opacity:.78}
 .mchips{display:flex;flex-wrap:wrap;gap:4px}
 .chip2{font-size:11px;border:1px solid var(--line,#e5e7eb);border-radius:999px;padding:1px 7px;opacity:.85}
 .mstats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;font-size:11.5px}
@@ -323,6 +341,7 @@ def _apply_user_settings(
     timezone=None,
     per_call=None,
     time_rules=None,
+    model_prices=None,
 ) -> None:
     """计费规则/注册开关的 PUT 应用。None = 不改。"""
     if time_rules is not None:
@@ -340,6 +359,15 @@ def _apply_user_settings(
         pool.price_in_per_1k = max(0.0, float(price_in))
     if price_out is not None:
         pool.price_out_per_1k = max(0.0, float(price_out))
+    if model_prices is not None:
+        # 按模型单价：dict 直接用；JSON 字符串先解析。清洗交给 UserPool。
+        parsed = model_prices
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except (ValueError, TypeError):
+                raise ValueError("model_prices 不是合法 JSON")
+        pool.model_prices = pool._clean_model_prices(parsed)
     if groups is not None and isinstance(groups, dict):
         cleaned = {str(k).strip(): max(0.0, float(v)) for k, v in groups.items() if str(k).strip()}
         if cleaned:
@@ -353,6 +381,33 @@ def _apply_user_settings(
             pass
     if peak_multiplier is not None:
         pool.peak_multiplier = max(1.0, float(peak_multiplier))
+
+
+def decorate_admin_html(html: str, site_name: str) -> str:
+    """管理面（控制台 + 登录页）统一注入壁纸与半透明内容底。
+
+    独立管理台（AdminServer）与嵌入式 /_admin 都必须走这里，否则会出现
+    「用户面板有背景、控制台/登录页没有」的不一致。
+    """
+    html = site_module.render(html, site_name)
+    try:
+        cfg = json.loads(paths.webui_theme_path().read_text(encoding="utf-8"))
+        bg = wallpaper_module.body_css(cfg)
+    except (OSError, ValueError):
+        bg = ""
+    if bg:
+        html = html.replace(
+            "</head>",
+            "<style id=\"rh-wallpaper\">" + bg +
+            ".wrap{background:rgba(255,255,255,.84);border-radius:16px;"
+            "padding:18px 20px;box-shadow:0 8px 30px rgba(38,33,92,.10)}</style></head>",
+            1,
+        )
+        # 轮换 / API 模式：管理面也跟同一份配置走，否则「设了轮换却只有面板在变」
+        spin = wallpaper_module.rotate_script(cfg)
+        if spin:
+            html = html.replace("</body>", spin + "</body>", 1)
+    return html
 
 
 class AdminHandler(BaseHTTPRequestHandler):
@@ -392,25 +447,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         return site_module.load_site(paths.site_path()).name
 
     def _send_html(self, html: str) -> None:
-        html = site_module.render(html, self._site_name())
-        # 管理面也吃同一份壁纸配置：内容区加半透明白底，保证表格可读
-        try:
-            cfg = json.loads(paths.webui_theme_path().read_text(encoding="utf-8"))
-            bg = wallpaper_module.body_css(cfg)
-        except (OSError, ValueError):
-            bg = ""
-        if bg:
-            html = html.replace(
-                "</head>",
-                "<style id=\"rh-wallpaper\">body{" + bg + "}"
-                ".wrap{background:rgba(255,255,255,.84);border-radius:16px;"
-                "padding:18px 20px;box-shadow:0 8px 30px rgba(38,33,92,.10)}</style></head>",
-                1,
-            )
-            # 轮换 / API 模式：管理面也跟同一份配置走，否则「设了轮换却只有面板在变」
-            spin = wallpaper_module.rotate_script(cfg)
-            if spin:
-                html = html.replace("</body>", spin + "</body>", 1)
+        html = decorate_admin_html(html, self._site_name())
         raw = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -614,6 +651,85 @@ class AdminHandler(BaseHTTPRequestHandler):
         persist_module.flush_all()
         now = time.time()
         pool = KeyPool.load(self.pool_path)
+        # 模型广场对外售价：按用户计费配置（分组倍率 × 当前时段倍率）折算，
+        # 不再依赖渠道进价字段——渠道价没配时广场不能显示成「未配置价格」。
+        pricing: dict[str, Any] = {
+            "display_group": "", "group_multiplier": 1.0, "models": {},
+        }
+        try:
+            upool = UserPool.load(self.server.users_path)  # type: ignore[attr-defined]
+            groups = dict(getattr(upool, "groups", {}) or {})
+            only = next(iter(groups)) if len(groups) == 1 else ""
+            mult = float(groups.get(only, 1.0)) if only else 1.0
+            rules = list(getattr(upool, "time_rules", []) or [])
+            quotes: dict[str, dict[str, Any]] = {}
+            for name, spec in (getattr(upool, "model_prices", {}) or {}).items():
+                if not isinstance(spec, dict):
+                    continue
+                meta = (
+                    upool.model_meta_for(name)
+                    if hasattr(upool, "model_meta_for") else {}
+                )
+                unit = str(spec.get("unit") or "")
+                unit_price = float(spec.get("unit_price") or 0.0)
+                unit_tokens = float(spec.get("unit_tokens") or 0.0)
+                per_call_only = "per_call" in spec and "in" not in spec and "out" not in spec
+                if (unit and unit_price > 0) or per_call_only:
+                    base_in = base_out = base_cache = 0.0
+                else:
+                    base_in = float(spec.get("in", upool.price_in_per_1k))
+                    base_out = float(spec.get("out", upool.price_out_per_1k))
+                    # 缓存读单价：模型 cache_in 优先，其次站点缓存价，最后按输入价 × 命中比例
+                    cache_raw = spec.get("cache_in")
+                    if cache_raw is not None:
+                        base_cache = float(cache_raw)
+                    elif getattr(upool, "cache_read_price_per_1k", None) is not None:
+                        base_cache = float(upool.cache_read_price_per_1k)
+                    else:
+                        base_cache = base_in * float(getattr(upool, "cache_read_ratio", 0.1) or 0.0)
+                tmult = float(upool.time_multiplier(now, model=name))
+                no_time = bool(unit and spec.get("no_time", True))
+                if no_time:
+                    tmult = 1.0
+                has_rule = (not no_time) and any(
+                    rule.get("models") is None
+                    or any(fnmatch.fnmatchcase(str(name), pat) for pat in (rule.get("models") or []))
+                    for rule in rules
+                )
+                quote = {
+                    "price_in_per_1m": round(base_in * mult * tmult * 1000, 4),
+                    "price_out_per_1m": round(base_out * mult * tmult * 1000, 4),
+                    "price_cache_per_1m": round(base_cache * mult * tmult * 1000, 4),
+                    "per_call": round(float(spec.get("per_call", 0.0) or 0.0) * mult * tmult, 6),
+                    "unit": unit,
+                    "unit_price": round(unit_price * mult * tmult, 8) if unit else 0,
+                    "unit_tokens": unit_tokens if unit else 0,
+                    "long_ctx": None,
+                    "intro": str(meta.get("intro") or ""),
+                    "vendor": str(meta.get("vendor") or ""),
+                    "group_multiplier": round(mult, 4),
+                    "time_multiplier": round(tmult, 4),
+                    "has_time_rule": has_rule,
+                }
+                lc = spec.get("long_ctx")
+                if isinstance(lc, dict) and int(lc.get("threshold") or 0) > 0:
+                    lc_in = float(lc.get("in_mult") or 1.0)
+                    lc_out = float(lc.get("out_mult") or 1.0)
+                    quote["long_ctx"] = {
+                        "threshold": int(lc["threshold"]),
+                        "in_mult": lc_in,
+                        "out_mult": lc_out,
+                        "price_in_per_1m": round(base_in * lc_in * mult * tmult * 1000, 4),
+                        "price_out_per_1m": round(base_out * lc_out * mult * tmult * 1000, 4),
+                    }
+                quotes[str(name)] = quote
+            pricing = {
+                "display_group": only,
+                "group_multiplier": round(mult, 4),
+                "models": quotes,
+            }
+        except Exception:
+            pass
         return {
             "pool_path": str(self.pool_path),
             "exists": self.pool_path.is_file(),
@@ -631,6 +747,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "api_compat": API_COMPAT,
             "totals": asdict(pool.totals()),
             "keys": [public_key(key, now) for key in pool.keys],
+            "pricing": pricing,
         }
 
     def _mutate(self, change: Callable[[KeyPool], Any]) -> Any:
@@ -1525,6 +1642,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                         timezone=body.get("timezone"),
                         per_call=body.get("per_call"),
                         time_rules=body.get("time_rules"),
+                        model_prices=body.get("model_prices"),
                     )
                 )
                 self._send_json(200, self._users_state())
@@ -2156,11 +2274,11 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         buf = _io.StringIO()
         writer = _csv.writer(buf)
-        writer.writerow(["时间", "令牌", "模型", "渠道", "结果", "流", "输入tokens",
+        writer.writerow(["时间", "令牌", "用户", "模型", "渠道", "结果", "流", "输入tokens",
                          "输出tokens", "缓存读", "耗时ms", "扣点", "上游成本", "备注"])
         for e in rows:
             writer.writerow([
-                e.get("ts", ""), e.get("token", ""), e.get("model", ""),
+                e.get("ts", ""), e.get("token", ""), e.get("user", ""), e.get("model", ""),
                 e.get("channel", ""), "ok" if e.get("ok") else "fail",
                 "stream" if e.get("stream") else "sync",
                 e.get("tokens_in", 0), e.get("tokens_out", 0), e.get("cache_read", 0),
@@ -3152,10 +3270,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             raw = json.loads(paths.webui_theme_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return {"bg_color": "", "bg_image": ""}
+            return {"bg_color": "", "bg_image": "", "bg_image_mobile": ""}
         return {
             "bg_color": str(raw.get("bg_color") or ""),
             "bg_image": str(raw.get("bg_image") or ""),
+            "bg_image_mobile": str(raw.get("bg_image_mobile") or ""),
             "bg_images": wallpaper_module.clean_images(raw.get("bg_images") or []),
             "bg_mode": str(raw.get("bg_mode") or "static"),
             "bg_rotate_seconds": wallpaper_module.clamp_seconds(raw.get("bg_rotate_seconds")),
@@ -3173,11 +3292,15 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         color = str(body.get("bg_color") or "").strip()
         image = str(body.get("bg_image") or "").strip()
+        mobile_image = str(body.get("bg_image_mobile") or "").strip()
         if color and not WEBUI_COLOR_RE.match(color):
             self._error(400, "背景色必须是 #RGB / #RRGGBB / #RRGGBBAA 十六进制")
             return
         if image and not _webui_image_ok(image):
             self._error(400, "背景图必须是 http(s):// 图片地址（不含空格与引号）")
+            return
+        if mobile_image and not _webui_image_ok(mobile_image):
+            self._error(400, "移动端背景图必须是 http(s):// 图片地址（不含空格与引号）")
             return
         images = wallpaper_module.clean_images(body.get("bg_images") or [])
         mode = str(body.get("bg_mode") or "static").strip().lower()
@@ -3212,6 +3335,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "bg_color": color,
             "bg_fit": fit,
             "bg_image": image,
+            "bg_image_mobile": mobile_image,
             "bg_images": images,
             "bg_mode": mode,
             "bg_rotate_seconds": wallpaper_module.clamp_seconds(body.get("bg_rotate_seconds")),
@@ -3608,8 +3732,9 @@ tr:last-child td{border-bottom:none}
 .mchips{display:flex;flex-wrap:wrap;gap:4px}
 .chip2{font-size:11px;color:var(--muted);background:var(--bg);
   border:1px solid var(--line);border-radius:6px;padding:0 6px;line-height:1.7}
-.mprice{display:flex;gap:14px;align-items:baseline;padding-top:9px;
+.mprice{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;padding-top:9px;
   border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.mprice > div{white-space:nowrap}
 .mprice .k{font-size:11px;color:var(--muted);margin-right:4px}
 .mprice .v{font-size:13.5px;font-weight:600}
 .mprice .u{font-size:10.5px;color:var(--muted);margin-left:2px}
@@ -3777,8 +3902,8 @@ tr:last-child td{border-bottom:none}
 <div class="pane" id="pane-models" style="display:none">
 <section class="panel">
   <h2>模型广场</h2>
-  <p class="muted">本站已启用的模型：价格、速度（输出 tok/s 中位数）、成功率、调用量。
-     数据来自渠道清单与请求明细，本地计算，不依赖第三方打点。</p>
+  <p class="muted">本站已启用的模型：对外售价（按当前分组与时段折算，元/百万 tokens）、速度（输出 tok/s 中位数）、成功率、调用量。
+     数据来自渠道清单、计费配置与请求明细，本地计算，不依赖第三方打点。</p>
   <div class="row">
     <input id="md-q" placeholder="搜索模型 / 渠道 / 分组" style="flex:2 1 220px" />
     <select id="md-sort" style="flex:0 1 150px">
@@ -4099,7 +4224,7 @@ tr:last-child td{border-bottom:none}
     <button id="r-load">查询</button>
   </div>
   <div style="overflow-x:auto;margin-top:10px"><table>
-    <thead><tr><th>时间</th><th>结果</th><th>来源</th><th>令牌</th><th>客户端身份</th><th>模型</th><th>渠道</th><th>tokens</th><th>耗时</th><th>IP</th><th>归因</th></tr></thead>
+    <thead><tr><th>时间</th><th>结果</th><th>来源</th><th>令牌</th><th>用户</th><th>客户端身份</th><th>模型</th><th>渠道</th><th>tokens</th><th>耗时</th><th>IP</th><th>归因</th></tr></thead>
     <tbody id="r-rows"></tbody>
   </table></div>
   <p class="hint">只记元数据，不含对话内容。明细落在 RELAYHUB_HOME\requests.jsonl。</p>
@@ -4162,12 +4287,16 @@ tr:last-child td{border-bottom:none}
   <div id="pv-out"></div>
 </section>
 <section class="panel">
-  <h2>本站在线查询（billing 接口）</h2>
+  <h2>本站在线查询（billing / pricing 接口）</h2>
   <p class="hint">开启后，下游用自己的令牌即可访问 <code>/v1/dashboard/billing/subscription</code> 与
-  <code>/v1/dashboard/billing/usage</code>（对标 new-api）。默认关闭，改完即时生效、无需重启。</p>
+  <code>/v1/dashboard/billing/usage</code>（对标 new-api）；并可公开访问 <code>GET /api/pricing</code>
+  查看本站模型价目（模型介绍、分组倍率、按页/按字符/长上下文计价）。默认关闭，改完即时生效、无需重启。</p>
   <div class="row">
     <label class="check">
       <input type="checkbox" id="feat-billing" style="min-width:auto"> 开放 billing 接口
+    </label>
+    <label class="check">
+      <input type="checkbox" id="feat-pricing" style="min-width:auto"> 开放 /api/pricing 价目接口
     </label>
     <button id="feat-save">保存</button>
     <span class="mono" id="feat-msg"></span>
@@ -4237,8 +4366,13 @@ tr:last-child td{border-bottom:none}
       <option value="contain">contain（完整显示）</option>
     </select></label>
   </div>
-  <div class="row" id="th-static-box">
-    <input id="th-image" placeholder="背景图 URL，如 https://example.com/bg.jpg（留空=无）" style="flex:1">
+  <div id="th-static-box">
+    <div class="row">
+      <input id="th-image" placeholder="背景图 URL，如 https://example.com/bg.jpg（留空=无）" style="flex:1">
+    </div>
+    <div class="row">
+      <input id="th-image-mobile" placeholder="移动端背景图 URL（≤768px 生效，留空=沿用桌面图）" style="flex:1">
+    </div>
   </div>
   <div class="row" id="th-rotate-box" style="display:none;flex-direction:column;align-items:stretch">
     <label style="flex:1 1 auto">轮换壁纸，一行一个（2~12 张）
@@ -4639,6 +4773,8 @@ function loadServer(){
       ['Python', d.python],
       ['平台', d.platform],
       ['运行时长', d.uptime_s==null?'-':Math.floor(d.uptime_s/3600)+' 小时 '+Math.floor(d.uptime_s%3600/60)+' 分'],
+      ['启动时间', d.started_at?new Date(d.started_at*1000).toLocaleString():'-'],
+      ['上次服务中断', d.last_interrupt_at?new Date(d.last_interrupt_at*1000).toLocaleString():'-'],
       ['线程数', d.threads],
       ['负载(1m)', d.load1==null?'不可用（Windows 无 getloadavg）':d.load1],
       ['进程内存', (d.memory&&d.memory.rss_mb!=null)?d.memory.rss_mb+' MB':'不可用（未装 psutil）'],
@@ -4745,11 +4881,14 @@ function loadFeatures(){
   api('GET','/api/features').then(function(f){
     var cb=document.getElementById('feat-billing');
     if(cb){cb.checked=!!f.billing_enabled;}
+    var pc=document.getElementById('feat-pricing');
+    if(pc){pc.checked=!!f.pricing_enabled;}
   }).catch(function(){});
 }
 document.getElementById('feat-save').onclick=function(){
   var msg=document.getElementById('feat-msg'); msg.textContent='保存中…';
-  api('POST','/api/features',{billing_enabled:document.getElementById('feat-billing').checked})
+  api('POST','/api/features',{billing_enabled:document.getElementById('feat-billing').checked,
+    pricing_enabled:document.getElementById('feat-pricing').checked})
     .then(function(f){msg.textContent='已保存（下一请求生效）';})
     .catch(function(e){msg.textContent='失败：'+e.message;});
 };
@@ -5381,7 +5520,7 @@ function loadRequests(){
       return '<tr><td class="mono">'+esc(when)+'</td>'+
         '<td>'+mark+stream+'</td>'+
         '<td>'+srcTag+'</td>'+
-        '<td>'+esc(e.token)+'</td>'+
+        '<td>'+esc(e.token)+'</td>'+'<td>'+esc(e.user||'-')+'</td>'+
         '<td>'+smText+'</td>'+
         '<td>'+esc(e.model||'-')+'</td>'+
         '<td>'+esc(e.channel||'-')+'</td>'+
@@ -5390,7 +5529,7 @@ function loadRequests(){
         '<td class="mono">'+esc(e.ip||'-')+'</td><td>'+reason+'</td></tr>';
     }).join('');
     document.getElementById('r-rows').innerHTML=rows||
-      '<tr><td colspan="11" style="color:var(--muted)">没有匹配的请求记录。</td></tr>';
+      '<tr><td colspan="12" style="color:var(--muted)">没有匹配的请求记录。</td></tr>';
   }).catch(function(e){toast('加载失败：'+e.message,false);});
 }
 document.getElementById('r-load').onclick=loadRequests;
@@ -5676,6 +5815,7 @@ function loadTheme(){
   api('GET','/api/webui').then(function(s){
     document.getElementById('th-color').value=s.bg_color||'';
     document.getElementById('th-image').value=s.bg_image||'';
+    document.getElementById('th-image-mobile').value=s.bg_image_mobile||'';
     document.getElementById('th-mode').value=s.bg_mode||'static';
     document.getElementById('th-fit').value=s.bg_fit||'cover';
     document.getElementById('th-images').value=(s.bg_images||[]).join(NL);
@@ -5696,6 +5836,7 @@ document.getElementById('th-save').onclick=function(){
   var images=(document.getElementById('th-images').value||'').split(NL).map(function(x){return x.trim();}).filter(function(x){return x;});
   var body={bg_color:document.getElementById('th-color').value.trim(),
             bg_image:document.getElementById('th-image').value.trim(),
+            bg_image_mobile:document.getElementById('th-image-mobile').value.trim(),
             bg_opacity:parseFloat(document.getElementById('th-opacity').value),
             bg_mode:document.getElementById('th-mode').value,
             bg_fit:document.getElementById('th-fit').value,
@@ -5768,6 +5909,12 @@ function mdFmt(n){
   return String(Math.round(n));
 }
 
+function mdPrice(n){
+  n=Number(n||0);
+  if(!isFinite(n)) return '0';
+  return String(parseFloat(n.toFixed(6)));
+}
+
 async function loadModels(){
   var msg=document.getElementById('md-msg');
   msg.textContent='读取中…';
@@ -5797,9 +5944,25 @@ async function loadModels(){
         if(k.enabled===false) r.on=false;
       });
     });
+    var pricing=(st.pricing||{});
+    var pm=pricing.models||{};
+    Object.keys(map).forEach(function(m){
+      var q=pm[m];
+      if(!q) return;
+      if(Number(q.price_in_per_1m)>0) map[m].pin=Number(q.price_in_per_1m)/1000;
+      if(Number(q.price_out_per_1m)>0) map[m].pout=Number(q.price_out_per_1m)/1000;
+      if(Number(q.price_in_per_1m)>0||Number(q.price_out_per_1m)>0) map[m].cache=true;
+      if(q.has_time_rule) map[m].peak=true;
+      if(q.unit) map[m].unit=q.unit;
+      if(q.long_ctx) map[m].longctx=true;
+      if(q.intro) map[m].intro=q.intro;
+      map[m].quote=q;
+    });
     (rq.entries||[]).forEach(function(e){
-      if(!e.model) return;
-      var r=rec(e.model);
+      // 只给渠道里真实存在的模型累计调用统计；用户请求过的不存在模型
+      // （拼错名/已下线/探测）不能凭请求日志创出卡片混进模型广场。
+      if(!e.model||!map[e.model]) return;
+      var r=map[e.model];
       r.calls++; if(e.ok) r.ok++;
       r.tin+=Number(e.tokens_in||0); r.tout+=Number(e.tokens_out||0);
       var ms=Number(e.latency_ms||0), out=Number(e.tokens_out||0);
@@ -5818,7 +5981,7 @@ function renderModels(){
   var sortKey=document.getElementById('md-sort').value;
   var list=MD_STATE.filter(function(m){
     if(!q) return true;
-    var hay=[m.name].concat(Object.keys(m.channels),Object.keys(m.groups)).join(' ').toLowerCase();
+    var hay=[m.name,m.intro||''].concat(Object.keys(m.channels),Object.keys(m.groups)).join(' ').toLowerCase();
     return hay.indexOf(q)>=0;
   });
   function speedOf(m){return mdMedian(m.speeds);}
@@ -5841,15 +6004,32 @@ function renderModels(){
       if(g!=='default') chips.push('<span class="chip2">'+esc(g)+'</span>'); });
     if(m.peak) chips.push('<span class="chip2">分时</span>');
     if(m.longctx) chips.push('<span class="chip2">长上下文</span>');
+    if(m.unit) chips.push('<span class="chip2">'+esc({page:'按页','1k_chars':'按字符',hour:'按小时',second:'按秒'}[m.unit]||m.unit)+'</span>');
     var speed=speedOf(m);
     var rate=m.calls?(okOf(m)*100).toFixed(1)+'%':'—';
     var hasPrice=!(m.pin===Infinity&&m.pout===Infinity);
-    var priceHtml=hasPrice
-      ? '<div class="mprice">'
-        +'<div><span class="k">入</span><span class="v">'+(m.pin===Infinity?'0':(m.pin*1000).toFixed(2))+'</span><span class="u">元/百万</span></div>'
-        +'<div><span class="k">出</span><span class="v">'+(m.pout===Infinity?'0':(m.pout*1000).toFixed(2))+'</span><span class="u">元/百万</span></div>'
+    var uq=m.quote&&m.quote.unit;
+    var priceHtml='';
+    if(uq){
+      var ul={page:['按页','元/页'],'1k_chars':['按字符','元/千字符'],hour:['按小时','元/小时'],second:['按秒','元/秒']}[uq]||['按单位','元/单位'];
+      priceHtml='<div class="mprice"><div><span class="k">'+ul[0]+'</span><span class="v">'+mdPrice(m.quote.unit_price)+'</span><span class="u">'+ul[1]+' · 不分时</span></div></div>';
+    }else if(hasPrice){
+      priceHtml='<div class="mprice">'
+        +'<div><span class="k">入</span><span class="v">'+(m.pin===Infinity?'0':mdPrice(m.pin*1000))+'</span><span class="u">元/百万</span></div>'
+        +'<div><span class="k">出</span><span class="v">'+(m.pout===Infinity?'0':mdPrice(m.pout*1000))+'</span><span class="u">元/百万</span></div>'
+        +(m.quote&&m.quote.price_cache_per_1m!==undefined&&m.quote.price_cache_per_1m!==null
+          ?'<div><span class="k">缓存</span><span class="v">'+mdPrice(m.quote.price_cache_per_1m)+'</span><span class="u">元/百万</span></div>'
+          :'')
+        +(m.quote&&m.quote.long_ctx
+          ?'<div><span class="k">长上下文&gt;'+Math.round(m.quote.long_ctx.threshold/1000)+'K</span><span class="v">'+mdPrice(m.quote.long_ctx.price_in_per_1m)+' / '+mdPrice(m.quote.long_ctx.price_out_per_1m)+'</span><span class="u">元/百万</span></div>'
+          :'')
         +'</div>'
-      : '<div class="mprice"><span class="u">未配置价格</span></div>';
+        +(m.quote?'<div class="msub">'+esc((m.quote.group_multiplier!==1||m.quote.has_time_rule)
+          ? ('分组 ×'+m.quote.group_multiplier+(m.quote.has_time_rule?' · 分时 ×'+m.quote.time_multiplier:''))
+          : '')+'</div>':'');
+    }else{
+      priceHtml='<div class="mprice"><span class="u">未配置价格</span></div>';
+    }
     var dot=m.on?'#2e9e6b':'#c3c8d0';
     var ic=m.icon
       ? '<img class="micon img" src="'+esc(m.icon)+'" alt="" loading="lazy">'
@@ -5863,6 +6043,7 @@ function renderModels(){
       +'</div>'
       +'<div class="mdot" style="background:'+dot+'" title="'+(m.on?'运行中':'已停用')+'"></div>'
       +'</div>'
+      +(m.intro?'<div class="mint">'+esc(m.intro)+'</div>':'')
       +(chips.length?'<div class="mchips">'+chips.join('')+'</div>':'')
       +priceHtml
       +(m.calls
@@ -6086,7 +6267,12 @@ gateTabs();
     "单次请求成本": "Per-request Cost",
     "查单次成本": "Look up cost",
     "本站在线查询（billing 接口）": "This station's billing API",
+    "本站在线查询（billing / pricing 接口）": "This station's billing and pricing API",
     "开放 billing 接口": "Enable billing API",
+    "开放 /api/pricing 价目接口": "Enable /api/pricing price list",
+    "（对标 new-api）；并可公开访问": "(new-api compatible); public access to",
+    "查看本站模型价目（模型介绍、分组倍率、按页/按字符/长上下文计价）。默认关闭，改完即时生效、无需重启。": "Browse this station's model pricing (intros, group multipliers, per-page / per-character / long-context tiers). Off by default; takes effect on the next request.",
+    "本站已启用的模型：对外售价（按当前分组与时段折算，元/百万 tokens）、速度（输出 tok/s 中位数）、成功率、调用量。 数据来自渠道清单、计费配置与请求明细，本地计算，不依赖第三方打点。": "Models enabled on this station: public prices (by current group and time window, per 1M tokens), speed (median output tok/s), success rate and calls. Computed locally from channels, billing config and request logs; no third-party tracking.",
     "项": "Item",
     "总额度": "Total Credit",
     "已用": "Used",
@@ -6488,6 +6674,7 @@ gateTabs();
     "编辑渠道：": "Edit channel: ",
     "置顶（不可关闭）": "Pin (cannot dismiss)",
     "背景图 URL，如 https://example.com/bg.jpg（留空=无）": "Background image URL, e.g. https://example.com/bg.jpg (blank = none)",
+    "移动端背景图 URL（≤768px 生效，留空=沿用桌面图）": "Mobile background image URL (applies at max-width 768px; blank = reuse desktop image)",
     "背景色，如 #1B2A4A（留空=默认）": "Background color, e.g. #1B2A4A (blank = default)",
     "背景透明度": "Background opacity",
     "自定义": "Custom",

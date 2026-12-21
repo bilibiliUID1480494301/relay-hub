@@ -327,3 +327,62 @@ def test_settle_unlimited_account_used_accounting() -> None:
     pool2.settle("u2", pre=10.0, actual=4.0)
     assert pool2.users[0].used == 0.0  # 5 - 6 → 取 0
     assert pool2.users[0].quota == 10_006.0  # 10000 + (pre-actual) = 多退 6
+
+def test_model_scoped_time_rules_with_group_price() -> None:
+    """0.5 分组 × 官网标价：DeepSeek 峰时 1.0、闲时 0.5；其他模型不受分时影响。"""
+    from datetime import datetime, timedelta, timezone
+
+    from relayhub.gateway.users import User, UserPool
+
+    pool = UserPool(
+        price_in_per_1k=0.0003, price_out_per_1k=0.0012,
+        groups={"0.5": 0.5},
+        time_rules=[
+            {"models": ["deepseek-*"], "dates": ["2027-01-01"], "hours": "*", "multiplier": 0.5},
+            {"models": ["deepseek-*"], "days": [0, 1, 2, 3, 4],
+             "hours": [[9, 11], [14, 17]], "multiplier": 1.0},
+            {"models": ["deepseek-*"], "days": "*", "hours": "*", "multiplier": 0.5},
+        ],
+        model_prices={
+            "deepseek-v4.1-flash": {"in": 0.0003, "out": 0.0012, "cache_in": 0.000006},
+            "glm-5.4": {"in": 0.0014, "out": 0.0035, "cache_in": 0.00026},
+        },
+    )
+    user = User(user_id="u1", username="u", password_hash="x", quota=100.0, group="0.5")
+    tz = timezone(timedelta(hours=8))
+    peak = datetime(2027, 1, 4, 10, 0, tzinfo=tz).timestamp()      # 周一 10:00 峰时
+    off = datetime(2027, 1, 4, 12, 30, tzinfo=tz).timestamp()      # 周一 12:30 闲时
+    holiday = datetime(2027, 1, 1, 10, 0, tzinfo=tz).timestamp()   # 元旦 10:00 闲时
+
+    # 1000 输入 tokens：官网 0.0003/1k × 分组 0.5 × 时段 1.0 = 0.00015
+    assert pool.cost_of(user, 1000, 0, ts=peak, model="deepseek-v4.1-flash") == 0.00015
+    # 闲时再 ×0.5
+    assert pool.cost_of(user, 1000, 0, ts=off, model="deepseek-v4.1-flash") == 0.000075
+    assert pool.cost_of(user, 1000, 0, ts=holiday, model="deepseek-v4.1-flash") == 0.000075
+    # GLM 没有分时：闲时仍是 0.0014×0.5=0.0007
+    assert pool.cost_of(user, 1000, 0, ts=off, model="glm-5.4") == 0.0007
+    # 缓存命中按模型 cache_in 计，且吃时段倍率：0.000006×0.5×0.5=0.0000015
+    assert pool.cost_of(user, 1000, 0, ts=off, cache_read=1000,
+                        model="deepseek-v4.1-flash") == 0.0000015
+
+
+def test_time_rules_survive_save_roundtrip(tmp_path) -> None:
+    """保存 users.json 不能丢 time_rules/timezone（旧版 save 漏字段，一保存就清空）。"""
+    from relayhub.gateway.users import User, UserPool
+
+    rules = [{"models": ["deepseek-*"], "days": "*", "hours": "*", "multiplier": 0.5}]
+    p = tmp_path / "users.json"
+    pool = UserPool(
+        users=[User(user_id="u1", username="a", password_hash="x", quota=10.0, group="0.5")],
+        groups={"0.5": 0.5}, timezone="Asia/Shanghai", per_call=0.01,
+        cache_read_ratio=0.25, time_rules=rules,
+    )
+    pool.save(p)
+    back = UserPool.load(p)
+    assert back.groups == {"0.5": 0.5}
+    assert back.timezone == "Asia/Shanghai"
+    assert back.per_call == 0.01
+    assert back.cache_read_ratio == 0.25
+    assert back.time_rules_raw == rules
+    assert back.time_multiplier(model="deepseek-v4.1-flash") == 0.5
+    assert back.time_multiplier(model="glm-5.4") == 1.0

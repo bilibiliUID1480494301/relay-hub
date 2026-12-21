@@ -64,7 +64,11 @@ def test_features_default_off_and_roundtrip(tmp_path: Path) -> None:
     assert features.billing_enabled(path) is True
     # 未知键被忽略
     features.save(path, {"nope": True})
-    assert features.load(path) == {"billing_enabled": True}
+    assert features.load(path) == {"billing_enabled": True, "pricing_enabled": False}
+    assert features.pricing_enabled(path) is False
+    features.save(path, {"pricing_enabled": True})
+    assert features.pricing_enabled(path) is True
+    assert features.billing_enabled(path) is True
 
 
 def test_features_corrupt_file_falls_back_to_defaults(tmp_path: Path) -> None:
@@ -108,3 +112,26 @@ def test_billing_requires_token(relay) -> None:
     base, _ = relay
     features.save(paths.features_path(), {"billing_enabled": True})
     assert _get(base, "/v1/dashboard/billing/subscription", None)[0] == 401
+
+
+# ---------------------------------------------------------------- /api/pricing
+
+
+def test_pricing_disabled_by_default(relay) -> None:
+    base, _ = relay
+    status, _body = _get(base, "/api/pricing", None)
+    assert status == 404
+
+
+def test_pricing_enabled_shape(relay) -> None:
+    base, _ = relay
+    features.save(paths.features_path(), {"pricing_enabled": True})
+    status, body = _get(base, "/api/pricing", None)
+    assert status == 200, body
+    assert body["success"] is True
+    assert isinstance(body["data"], list)
+    for key in ("group_ratio", "usable_group", "vendors", "supported_endpoint",
+                "model_order", "pricing_version", "time_rules"):
+        assert key in body
+    dumped = json.dumps(body, ensure_ascii=False).lower()
+    assert "upstream" not in dumped and "api_key" not in dumped

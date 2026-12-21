@@ -34,10 +34,27 @@ from .pool import (
     AUTH_MODE_BEARER,
     PROTOCOL_ANTHROPIC,
     PROTOCOL_GEMINI_API,
+    PROTOCOL_OPENAI_CHAT,
     UpstreamKey,
+    key_speaks_model,
 )
 
 ANTHROPIC_VERSION = "2023-06-01"
+
+# 能走同步/流式翻译链路的三种出站方言（openai-responses 由原生直通单独处理）
+_OUTBOUND_WANTED = (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI_CHAT, PROTOCOL_GEMINI_API)
+
+
+def outbound_protocol(key: UpstreamKey, model: str | None, wanted: str = "") -> str:
+    """本次出站用哪种方言。
+
+    多协议上游（new-api 等）同一模型常同时支持 chat / messages / gemini：
+    下游用什么方言、渠道对该模型原生支持它，就按原生方言出站（内部 IR 本就是
+    Anthropic 形态，走 /messages 等于零翻译）；否则回落渠道主协议走翻译。
+    """
+    if wanted in _OUTBOUND_WANTED and key_speaks_model(key, wanted, model):
+        return wanted
+    return key.protocol
 
 # OpenAI 客户端基本不传 max_tokens，而 Anthropic 的 max_tokens 是必填字段。
 # 与其让上游回一句 "max_tokens: field required"，不如给个保守默认值。
@@ -183,12 +200,16 @@ def _auth_headers(
     accept_sse: bool,
     access_token: str | None = None,
     trace_headers: dict[str, str] | None = None,
+    protocol: str | None = None,
 ) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
+    # 多协议出站时鉴权头要按「本次方言」走，而不是渠道主协议：
+    # 主协议是 openai-chat 的渠道这次走 /messages，就得发 x-api-key + version。
+    proto = protocol or key.protocol
     if key.auth_mode == AUTH_MODE_BEARER:
         # ANTHROPIC_AUTH_TOKEN 风格的上游：协议是 Anthropic 但凭证是 Bearer
         headers["Authorization"] = f"Bearer {key.api_key}"
-    elif key.protocol == PROTOCOL_ANTHROPIC:
+    elif proto == PROTOCOL_ANTHROPIC:
         headers["x-api-key"] = key.api_key
         headers["anthropic-version"] = ANTHROPIC_VERSION
     else:
@@ -903,15 +924,17 @@ def call_once(
     payload: dict[str, Any],
     timeout: float = 120.0,
     trace_headers: dict[str, str] | None = None,
+    wanted_protocol: str = "",
 ) -> UpstreamReply:
-    if key.protocol == PROTOCOL_GEMINI_API:
+    dialect = outbound_protocol(key, str(payload.get("model") or ""), wanted_protocol)
+    if dialect == PROTOCOL_GEMINI_API:
         try:
             message, tokens_in, tokens_out = gemini_api.call(key, payload, timeout)
         except gemini_api.GeminiApiError as exc:
             raise UpstreamError(exc.status, exc.detail, _retryable(exc.status)) from exc
         return UpstreamReply(message=message, tokens_in=tokens_in, tokens_out=tokens_out)
     payload = strip_private(payload)
-    anthropic_side = key.protocol == PROTOCOL_ANTHROPIC
+    anthropic_side = dialect == PROTOCOL_ANTHROPIC
     path = "/messages" if anthropic_side else "/chat/completions"
     connection, url = _open(key, path, timeout)
     try:
@@ -920,7 +943,9 @@ def call_once(
         else:
             outbound = {**to_openai_request(payload), "stream": False}
         body = json.dumps(outbound, ensure_ascii=False).encode("utf-8")
-        headers = _auth_headers(key, accept_sse=False, trace_headers=trace_headers)
+        headers = _auth_headers(
+            key, accept_sse=False, trace_headers=trace_headers, protocol=dialect
+        )
         headers["Content-Length"] = str(len(body))
         connection.request("POST", url, body=body, headers=headers)
         response = connection.getresponse()
@@ -1033,6 +1058,7 @@ def stream_events(
     timeout: float = 300.0,
     on_usage: Callable[[int, int], None] | None = None,
     trace_headers: dict[str, str] | None = None,
+    wanted_protocol: str = "",
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     payload = strip_private(payload)
     """产出 Anthropic 形态的 (event, payload) 序列。
@@ -1040,9 +1066,10 @@ def stream_events(
     上游是 anthropic 协议时原样透传；是 openai 协议时边收边翻译。
     连不上 / 非 200 会在第一次 next() 时抛出，因此调用方可以先 peek 再决定是否放弃这个 Key。
     """
-    if key.protocol == PROTOCOL_GEMINI_API:
+    dialect = outbound_protocol(key, str(payload.get("model") or ""), wanted_protocol)
+    if dialect == PROTOCOL_GEMINI_API:
         yield from gemini_api.stream(key, payload, timeout, on_usage)
-    elif key.protocol == PROTOCOL_ANTHROPIC:
+    elif dialect == PROTOCOL_ANTHROPIC:
         yield from _stream_anthropic(key, payload, timeout, on_usage, trace_headers)
     else:
         yield from _stream_openai_as_anthropic(key, payload, timeout, on_usage, trace_headers)
@@ -1060,7 +1087,9 @@ def _stream_anthropic(
     cache_read = cache_creation = 0
     try:
         body = json.dumps({**payload, "stream": True}, ensure_ascii=False).encode("utf-8")
-        headers = _auth_headers(key, accept_sse=True, trace_headers=trace_headers)
+        headers = _auth_headers(
+            key, accept_sse=True, trace_headers=trace_headers, protocol=PROTOCOL_ANTHROPIC
+        )
         headers["Content-Length"] = str(len(body))
         connection.request("POST", url, body=body, headers=headers)
         response = connection.getresponse()
@@ -1161,7 +1190,9 @@ def _stream_openai_as_anthropic(
         outbound["stream"] = True
         outbound["stream_options"] = {"include_usage": True}
         body = json.dumps(outbound, ensure_ascii=False).encode("utf-8")
-        headers = _auth_headers(key, accept_sse=True, trace_headers=trace_headers)
+        headers = _auth_headers(
+            key, accept_sse=True, trace_headers=trace_headers, protocol=PROTOCOL_OPENAI_CHAT
+        )
         headers["Content-Length"] = str(len(body))
         connection.request("POST", url, body=body, headers=headers)
         response = connection.getresponse()

@@ -16,11 +16,14 @@
   * `days`：`"*"` 或 0-6 列表（0=周一）
   * `hours`：`"*"`、整点列表 `[9,10]`，或区间 `[[9,21]]`（含头含尾）、跨零点 `[[22,2]]`
   * `dates`：`"YYYY-MM-DD"` 列表，命中时只看日期、忽略 days
+  * `models`：可选模型通配符列表（如 `["deepseek-*"]`）；写了只对该模型
+    生效，未写 / `"*"` = 全模型通用。同一张表可混排按模型规则与通用规则。
   * 全部规则都不命中 → 1.0
 """
 
 from __future__ import annotations
 
+import fnmatch
 import time
 from datetime import datetime
 from typing import Any
@@ -64,6 +67,26 @@ def _norm_hours(raw: Any) -> list[tuple[int, int]] | None:
     return spans or None
 
 
+def _norm_models(raw: Any) -> list[str] | None:
+    """None = 全模型通用；列表 = 只匹配这些通配符（空列表 = 坏规则）。"""
+    if raw in (None, "", "*"):
+        return None
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(m).strip() for m in raw if m is not None and str(m).strip()] or []
+
+
+def _model_hit(patterns: list[str] | None, model: str | None) -> bool:
+    """规则没限定模型 → 命中；限定了则要求 model 非空且匹配任一通配符。"""
+    if patterns is None:
+        return True
+    if not model:
+        return False
+    return any(fnmatch.fnmatchcase(str(model), pattern) for pattern in patterns)
+
+
 def compile_rules(raw: Any) -> list[dict[str, Any]]:
     """把落盘配置编成可快速匹配的形式；坏条目直接丢掉，不让计费 500。"""
     if not isinstance(raw, (list, tuple)):
@@ -79,11 +102,16 @@ def compile_rules(raw: Any) -> list[dict[str, Any]]:
         if not 0 < multiplier <= MAX_MULTIPLIER:
             continue
         dates = {str(d) for d in (item.get("dates") or []) if isinstance(d, str)}
+        patterns = _norm_models(item.get("models"))
+        if patterns is not None and not patterns:
+            # 显式写了 models 但全是空串：当坏规则丢弃，别误伤成全模型通用
+            continue
         out.append(
             {
                 "days": _norm_days(item.get("days")),
                 "hours": _norm_hours(item.get("hours")),
                 "dates": dates,
+                "models": patterns,
                 "multiplier": multiplier,
             }
         )
@@ -104,9 +132,16 @@ def _hour_hit(spans: list[tuple[int, int]] | None, hour: int) -> bool:
 
 
 def multiplier_for(
-    rules: list[dict[str, Any]], ts: float | None = None, tz: str = "Asia/Shanghai"
+    rules: list[dict[str, Any]],
+    ts: float | None = None,
+    tz: str = "Asia/Shanghai",
+    model: str | None = None,
 ) -> float:
-    """按顺序找第一条命中的规则；一条都不中按 1.0。"""
+    """按顺序找第一条命中的规则；一条都不中按 1.0。
+
+    `model` 用于匹配规则的 `models` 通配符：未限定模型的规则对任何调用都
+    命中；限定了模型的规则在 model 为空或不匹配时跳过。
+    """
     if not rules:
         return 1.0
     moment = ts if ts is not None else time.time()
@@ -122,6 +157,8 @@ def multiplier_for(
     weekday = stamp.weekday()
     today = stamp.strftime("%Y-%m-%d")
     for rule in rules:
+        if not _model_hit(rule.get("models"), model):
+            continue
         if rule["dates"]:
             if today not in rule["dates"]:
                 continue

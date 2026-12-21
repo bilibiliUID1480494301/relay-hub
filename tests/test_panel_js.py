@@ -52,6 +52,11 @@ def test_admin_panel_inline_scripts_are_valid_js():
         assert code == 0, f"PAGE_HTML 第 {i} 段脚本语法错误：{err[:300]}"
 
 
+def test_admin_model_market_ignores_unknown_request_models():
+    """模型广场只展示渠道配置里的模型；请求日志里出现过的不存在模型不能创卡片。"""
+    assert "if(!e.model||!map[e.model]) return;" in admin_mod.PAGE_HTML
+
+
 @needs_node
 @pytest.mark.parametrize("cfg", [
     {"bg_mode": "api", "bg_api_url": "https://a.example/w"},
@@ -62,3 +67,10 @@ def test_generated_wallpaper_script_is_valid_js(cfg):
     body = re.sub(r"^<script>|</script>$", "", js)
     code, err = _check(body)
     assert code == 0, err[:300]
+
+def test_admin_model_market_shows_cache_price():
+    """模型广场必须合并 state.pricing（含缓存读价），不能只显示渠道进价或「未配置价格」。"""
+    html = admin_mod.PAGE_HTML
+    assert "var pricing=(st.pricing||{});" in html
+    assert "price_cache_per_1m" in html
+    assert "mdPrice(" in html
