@@ -57,6 +57,23 @@ def _clean_long_ctx(raw: object) -> dict | None:
     }
 
 
+# 分组客户端策略：目前只认 claude-code（该组仅限 Claude Code 客户端访问）。
+CLIENT_POLICIES = ("claude-code",)
+
+
+def _clean_client_policies(raw: object) -> dict[str, str]:
+    """清洗分组客户端策略：{group: "claude-code"}，未知策略直接丢弃。"""
+    out: dict[str, str] = {}
+    if not isinstance(raw, dict):
+        return out
+    for group, policy in raw.items():
+        name = str(group or "").strip()
+        value = str(policy or "").strip().lower()
+        if name and value in CLIENT_POLICIES:
+            out[name] = value
+    return out
+
+
 def _clean_model_meta(raw: object) -> dict[str, dict]:
     """清洗模型文案/元信息：{model: {intro, vendor, tags}}。"""
     out: dict[str, dict] = {}
@@ -247,6 +264,7 @@ class UserPool:
         peak_multiplier: float = 1.0,
         model_prices: dict[str, dict] | None = None,
         model_meta: dict[str, dict] | None = None,
+        client_policies: dict[str, str] | None = None,
     ) -> None:
         self.users: list[User] = list(users or [])
         self.allow_register = bool(allow_register)
@@ -283,6 +301,8 @@ class UserPool:
         self.model_prices = self._clean_model_prices(model_prices)
         # 模型文案/元信息（介绍、厂商标识）：只做展示，不参与计费。
         self.model_meta = _clean_model_meta(model_meta)
+        # 分组客户端策略：{group: "claude-code"}（该组仅限 Claude Code 客户端）
+        self.client_policies = _clean_client_policies(client_policies)
 
     @staticmethod
     def _clean_model_prices(raw: dict | None) -> dict[str, dict]:
@@ -328,6 +348,10 @@ class UserPool:
                 out[model] = entry
         return out
 
+    def client_policy_for(self, group: str | None) -> str:
+        """分组的客户端策略（没配返回空串）。"""
+        return self.client_policies.get(str(group or "").strip(), "")
+
     def model_meta_for(self, model: str | None) -> dict:
         """模型文案/元信息（没配返回空 dict，调用方别当 None 用）。"""
         return dict(self.model_meta.get(str(model or "").strip()) or {})
@@ -357,6 +381,7 @@ class UserPool:
             peak_multiplier=float(raw.get("peak_multiplier", 1.0) or 1.0),
             model_prices=raw.get("model_prices"),
             model_meta=raw.get("model_meta"),
+            client_policies=raw.get("client_policies"),
         )
 
     def save(self, path: Path) -> None:
@@ -381,6 +406,7 @@ class UserPool:
             "time_rules": self.time_rules_raw,
             "model_prices": self.model_prices,
             "model_meta": self.model_meta,
+            "client_policies": self.client_policies,
             "users": [u.to_dict() for u in self.users],
         }
         write_json_atomic(path, payload)

@@ -226,11 +226,16 @@ def body_css(config: dict[str, Any] | None) -> str:
         )
     mobile = wp.get("mobile_image") or ""
     if mobile:
-        # 手机上用竖屏专用图；!important 压过轮换脚本写的内联 background-image
+        # 手机上用竖屏专用图：挂在 position:fixed 的伪元素层上，视口定尺寸。
+        # 不能在手机上继续用 body 背景 + scroll——长页面（模型广场/日志）时
+        # body 高度等于整页高度，cover 会按整页高度缩放，壁纸被放大成只剩一撮头发；
+        # 也不能用 background-attachment:fixed（iOS Safari 不支持）。
+        # z-index:-1 的 ::before 在内容之下、在 body 自身背景之上，所以 body 图要清掉。
         extra += (
-            "@media (max-width:768px){body{background-image:url('" + mobile + "') !important;"
-            "background-size:cover;background-repeat:no-repeat;"
-            "background-attachment:scroll;background-position:center top;}}"
+            "@media (max-width:768px){body{background-image:none !important}"
+            "body::before{content:\"\";position:fixed;inset:0;z-index:-1;pointer-events:none;"
+            "background-image:url('" + mobile + "') !important;background-size:cover;"
+            "background-repeat:no-repeat;background-position:center top;}}"
         )
     css = ("body{" + decls + "}") if decls else ""
     return css + extra

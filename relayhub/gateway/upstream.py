@@ -15,8 +15,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
-import re
 import re
 import ssl
 import threading
@@ -386,6 +387,56 @@ def _openai_image_to_anthropic(image_url: Any) -> dict[str, Any] | None:
     return None
 
 
+def _openai_file_to_anthropic(part: Any) -> dict[str, Any] | None:
+    """OpenAI 的 file 内容块 → Anthropic document 块。
+
+    chat 的 file part 形如 {"type":"file","file":{"filename":...,"file_data":"data:application/pdf;base64,..."}}；
+    Responses 的 input_file 则是把 file_id/file_data 放在顶层。两种都收：
+      * file_id（Files API 引用）Anthropic 方言没有对应概念 → 400 说清楚，不静默丢；
+      * data URL：application/pdf → base64 document；text/* → text document（base64 先解码）；
+        image/* → image 块；
+      * 裸文本 → text document。
+    """
+    file_obj = part.get("file") if isinstance(part, dict) and isinstance(part.get("file"), dict) else part
+    if not isinstance(file_obj, dict):
+        raise UpstreamError(400, "无法识别的 file 内容块", False)
+    if file_obj.get("file_id") and not file_obj.get("file_data"):
+        raise UpstreamError(
+            400,
+            "file 块带 file_id 时无法翻译为 Anthropic 方言；"
+            "请直接传 file_data（data URL），或先用 /v1/tools/ocr 取文本",
+            False,
+        )
+    raw = file_obj.get("file_data")
+    if not isinstance(raw, str) or not raw.strip():
+        raise UpstreamError(400, "file 块缺少 file_data，无法翻译", False)
+    raw = raw.strip()
+    if not raw.startswith("data:"):
+        return {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": raw}}
+    head, _, data = raw.partition(",")
+    media = (head[len("data:"):].split(";", 1)[0] or "").strip().lower()
+    is_b64 = ";base64" in head.lower()
+    if not data:
+        raise UpstreamError(400, "file 块的 data URL 为空", False)
+    if media == "application/pdf":
+        return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+    if media.startswith("text/") or media in ("application/json", "application/xml"):
+        text = data
+        if is_b64:
+            try:
+                text = base64.b64decode(data).decode("utf-8")
+            except Exception as exc:  # noqa: BLE001 - 解不开就报 400，别静默变空
+                raise UpstreamError(400, f"file 块的 base64 文本解码失败：{exc}", False) from exc
+        return {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": text}}
+    if media.startswith("image/"):
+        if is_b64:
+            return {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}
+        return {"type": "image", "source": {"type": "url", "url": raw}}
+    raise UpstreamError(
+        400, f"暂不支持把 {media or '未知类型'} 的 file 块翻译为 Anthropic 方言", False
+    )
+
+
 def _openai_functions_to_anthropic(specs: Any) -> list[dict[str, Any]]:
     """OpenAI 的 tools 或 legacy functions → Anthropic tools。
 
@@ -465,6 +516,85 @@ def strip_private(payload: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in payload.items() if not k.startswith("_")}
 
 
+def _anthropic_outbound(payload: dict[str, Any]) -> dict[str, Any]:
+    """发往 Anthropic 上游前清掉 IR 里 Anthropic 不认的 OpenAI 字段。
+
+    `reasoning_effort` 是 OpenAI 方言字段：部分 Anthropic 风格上游会直接拒收
+    （实测返回 5xx upstream gateway error）。档位已经
+    在 to_anthropic_request 里翻成了原生 `thinking.budget_tokens`，这里只负责
+    把原文残留去掉；OpenAI 方言出站走 to_openai_request，不受影响。
+    """
+    out = dict(payload)
+    out.pop("reasoning_effort", None)
+    return out
+
+
+# OpenAI reasoning_effort → Anthropic thinking.budget_tokens（0 = 不开思考）。
+# 取值与 to_openai_request 的反向映射（>=16000 high / >=4000 medium / >0 low）对齐。
+_EFFORT_BUDGETS = {
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "xhigh": 32000,
+    "max": 32000,
+}
+
+
+def _effort_to_thinking_budget(effort: str) -> int:
+    word = (effort or "").strip().lower()
+    if word in ("off", "none", "disabled", "0"):
+        return 0
+    return _EFFORT_BUDGETS.get(word, 0)
+
+
+# Claude Code 官方订阅号池的客户端指纹：system 第一块 + metadata.user_id 格式。
+_CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
+_CLAUDE_UID_RE = re.compile(
+    r"^user_[0-9a-f]{16,}_account_[0-9a-f-]{8,}_session_[0-9a-f-]{8,}$"
+)
+
+
+def ensure_claude_code_body(payload: dict[str, Any]) -> dict[str, Any]:
+    """补齐 Claude Code 客户端指纹字段（system 前缀 / metadata.user_id）。
+
+    只补缺失或不合法的字段，不覆盖已有合法值，也不改 messages/tools 等正文。
+    用于只放行 Claude Code 的上游号池组（见 UpstreamKey.claude_code_relay）。
+    """
+    out = dict(payload)
+    prefix_block = {
+        "type": "text",
+        "text": _CLAUDE_CODE_SYSTEM,
+        "cache_control": {"type": "ephemeral"},
+    }
+    system = out.get("system")
+    has_prefix = False
+    if isinstance(system, str):
+        has_prefix = _CLAUDE_CODE_SYSTEM in system
+        if not has_prefix:
+            out["system"] = [prefix_block, {"type": "text", "text": system}]
+    elif isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and _CLAUDE_CODE_SYSTEM in str(block.get("text") or ""):
+                has_prefix = True
+                break
+        if not has_prefix:
+            out["system"] = [prefix_block, *system]
+    else:
+        out["system"] = [prefix_block]
+
+    meta = out.get("metadata")
+    meta = dict(meta) if isinstance(meta, dict) else {}
+    uid = str(meta.get("user_id") or "")
+    if not _CLAUDE_UID_RE.match(uid):
+        digest = hashlib.sha256((uid or "relayhub").encode("utf-8")).hexdigest()
+        acct = f"{digest[0:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
+        sess = f"{digest[32:40]}-{digest[40:44]}-{digest[44:48]}-{digest[48:52]}-{digest[52:64]}"
+        meta["user_id"] = f"user_{digest}_account_{acct}_session_{sess}"
+    out["metadata"] = meta
+    return out
+
+
 def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
     """Anthropic Messages 请求 → OpenAI Chat Completions 请求（含 tools/tool_use/tool_result 互译）。"""
     messages: list[dict[str, Any]] = []
@@ -480,6 +610,7 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
         if role == "user":
             text_parts: list[str] = []
             image_parts: list[dict[str, Any]] = []
+            file_parts: list[dict[str, Any]] = []
             tool_results: list[dict[str, Any]] = []
             if isinstance(content, str):
                 text_parts.append(content)
@@ -502,6 +633,18 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                         if stype == "text" and str(source.get("data") or "").strip():
                             # 纯文本能无损内联，直接拼进正文
                             text_parts.append(str(source.get("data")))
+                        elif stype == "base64" and str(source.get("media_type") or "") == "application/pdf":
+                            # PDF：OpenAI chat 的 file part 支持 data URL；保持二进制不降级
+                            file_parts.append(
+                                {
+                                    "type": "file",
+                                    "file": {
+                                        "filename": str(part.get("title") or "document.pdf"),
+                                        "file_data": "data:application/pdf;base64,"
+                                        + str(source.get("data") or ""),
+                                    },
+                                }
+                            )
                         elif stype == "file":
                             # file_id 是上游 Files API 的引用，OpenAI 方言里没有对应概念。
                             # 宁可 400 说清楚，也不要让文档静默消失。
@@ -517,12 +660,13 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                             )
                     elif ptype == "tool_result":
                         tool_results.append(part)
-            # 有图时 content 必须用块数组（OpenAI 多模态格式），纯文本保持字符串
-            if image_parts:
+            # 有图/文件时 content 必须用块数组（OpenAI 多模态格式），纯文本保持字符串
+            if image_parts or file_parts:
                 parts: list[dict[str, Any]] = []
                 if "".join(text_parts).strip():
                     parts.append({"type": "text", "text": "".join(text_parts)})
                 parts.extend(image_parts)
+                parts.extend(file_parts)
                 messages.append({"role": "user", "content": parts})
             elif text_parts:
                 messages.append({"role": "user", "content": "".join(text_parts)})
@@ -594,6 +738,14 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
     choice = _tool_choice_to_openai(payload.get("tool_choice"))
     if choice is not None and out.get("tools"):
         out["tool_choice"] = choice
+    if out.get("tools") and isinstance(payload.get("tool_choice"), dict) \
+            and payload["tool_choice"].get("disable_parallel_tool_use"):
+        out["parallel_tool_calls"] = False
+    meta = payload.get("metadata")
+    if isinstance(meta, dict):
+        uid = str(meta.get("user_id") or "").strip()
+        if uid:
+            out["user"] = uid
     for source, target in (
         ("max_tokens", "max_tokens"),
         ("temperature", "temperature"),
@@ -666,7 +818,7 @@ def _openai_user_content_to_anthropic(content: Any) -> Any:
     if not isinstance(content, list):
         return ""
     blocks: list[dict[str, Any]] = []
-    has_image = False
+    has_media = False
     for part in content:
         if not isinstance(part, dict):
             continue
@@ -679,13 +831,18 @@ def _openai_user_content_to_anthropic(content: Any) -> Any:
             image = _openai_image_to_anthropic(part.get("image_url") or part)
             if image is not None:
                 blocks.append(image)
-                has_image = True
+                has_media = True
+        elif kind in ("file", "input_file"):
+            doc = _openai_file_to_anthropic(part)
+            if doc is not None:
+                blocks.append(doc)
+                has_media = True
         elif kind in ("audio", "input_audio"):
             raise UpstreamError(
                 400, f"本版本不支持 OpenAI 多模态块 {kind} 的翻译", retryable=False
             )
-    if not has_image:
-        # 无图退回纯文本（拼接顺序与旧版一致），避免无谓的块数组
+    if not has_media:
+        # 无图/文档退回纯文本（拼接顺序与旧版一致），避免无谓的块数组
         return "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
     if not any(b.get("type") == "text" for b in blocks):
         blocks.insert(0, {"type": "text", "text": ""})
@@ -730,7 +887,7 @@ def _tool_choice_to_anthropic(choice: Any) -> dict[str, Any] | None:
     if kind in ("auto", "any", "none"):
         return {"type": kind}
     if kind == "function":
-        name = (choice.get("function") or {}).get("name")
+        name = (choice.get("function") or {}).get("name") or choice.get("name")
         if isinstance(name, str) and name:
             return {"type": "tool", "name": name}
     return None
@@ -751,14 +908,15 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
-        if role == "system":
+        if role in ("system", "developer"):
+            # OpenAI 新方言用 developer 角色承载系统指令；Anthropic 只有顶层 system
             text = _flatten_openai_content(message.get("content"))
             if text.strip():
                 system_parts.append(text)
             continue
         if role == "tool":
             # OpenAI 的 tool 角色 → Anthropic 的 tool_result 块（放在一条 user 消息里）。
-            # content 可能是块数组（带 image_url）：与 _tool_result_content 对称，
+            # content 可能是块数组（带 image_url / file）：与 _tool_result_content 对称，
             # 截图类工具的结果图在 OpenAI 入站这条路上也不能被摊平丢失。
             raw_content = message.get("content")
             if isinstance(raw_content, list):
@@ -766,27 +924,40 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
                 for part in raw_content:
                     if not isinstance(part, dict):
                         continue
-                    if part.get("type") == "text":
+                    ptype = part.get("type")
+                    if ptype == "text":
                         blocks.append({"type": "text", "text": str(part.get("text") or "")})
-                    elif part.get("type") == "image_url":
+                    elif ptype == "image_url":
                         image = _openai_image_to_anthropic(part.get("image_url"))
                         if image is not None:
                             blocks.append(image)
+                    elif ptype in ("file", "input_file"):
+                        doc = _openai_file_to_anthropic(part)
+                        if doc is not None:
+                            blocks.append(doc)
                 tool_content: Any = blocks or ""
             else:
                 tool_content = _flatten_openai_content(raw_content)
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": message.get("tool_call_id"),
-                            "content": tool_content,
-                        }
-                    ],
-                }
-            )
+            tool_block = {
+                "type": "tool_result",
+                "tool_use_id": message.get("tool_call_id"),
+                "content": tool_content,
+            }
+            # 并行的多个 tool 结果在 OpenAI 里是连续多条 tool 消息；Anthropic 要求
+            # 这些 tool_result 放在同一条 user 消息里（顺序保持一致）。
+            if (
+                messages
+                and messages[-1].get("role") == "user"
+                and isinstance(messages[-1].get("content"), list)
+                and messages[-1]["content"]
+                and all(
+                    isinstance(b, dict) and b.get("type") == "tool_result"
+                    for b in messages[-1]["content"]
+                )
+            ):
+                messages[-1]["content"].append(tool_block)
+            else:
+                messages.append({"role": "user", "content": [tool_block]})
             continue
         if role == "assistant":
             text = _flatten_openai_content(message.get("content"))
@@ -809,7 +980,20 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
                         "input": _parse_arguments(func.get("arguments")),
                     }
                 )
-            messages.append({"role": "assistant", "content": content_blocks})
+            legacy_call = message.get("function_call")
+            if isinstance(legacy_call, dict) and legacy_call.get("name"):
+                # 老版 OpenAI functions 协议的 function_call → tool_use
+                content_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": f"call_{uuid.uuid4().hex[:16]}",
+                        "name": legacy_call.get("name"),
+                        "input": _parse_arguments(legacy_call.get("arguments")),
+                    }
+                )
+            if content_blocks:
+                # 空 assistant 消息（content 为空且无工具调用）Anthropic 不接受空 content 数组
+                messages.append({"role": "assistant", "content": content_blocks})
             continue
         if role == "user":
             messages.append(
@@ -819,7 +1003,12 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "model": payload.get("model"),
         "messages": messages,
-        "max_tokens": int(payload.get("max_tokens") or DEFAULT_MAX_TOKENS),
+        # OpenAI 新客户端可能只发 max_completion_tokens（max_tokens 已废弃）
+        "max_tokens": int(
+            payload.get("max_tokens")
+            or payload.get("max_completion_tokens")
+            or DEFAULT_MAX_TOKENS
+        ),
     }
     # 内部 IR 用 Anthropic 形态，但 OpenAI 带进来的这些概念 Anthropic 没有：
     # 塞进 _extras 随请求走，出站时各协议按自己能表达的部分取用。
@@ -842,8 +1031,14 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     if ofunctions:
         out.setdefault("tools", []).extend(_openai_functions_to_anthropic(ofunctions))
     choice = _tool_choice_to_anthropic(payload.get("tool_choice"))
-    if choice is not None and out.get("tools"):
-        out["tool_choice"] = choice
+    if out.get("tools"):
+        if payload.get("parallel_tool_calls") is False:
+            # OpenAI 的 parallel_tool_calls=false ↔ Anthropic 的 disable_parallel_tool_use
+            if not isinstance(choice, dict):
+                choice = {"type": "auto"}
+            choice["disable_parallel_tool_use"] = True
+        if choice is not None:
+            out["tool_choice"] = choice
     # OpenAI 的联网搜索开关 → Anthropic 的 web_search 服务端工具（原生搜索入口互译）。
     if payload.get("web_search_options") is not None:
         opts = payload["web_search_options"] if isinstance(payload["web_search_options"], dict) else {}
@@ -854,18 +1049,35 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
                 "max_uses": int(opts.get("max_uses") or 3),
             }
         )
-    for source, target in (("temperature", "temperature"), ("top_p", "top_p")):
+    for source, target in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k")):
         if payload.get(source) is not None:
             out[target] = payload[source]
+    # OpenAI 的 user → Anthropic metadata.user_id（用于滥用追踪/缓存键，不参与计费）
+    meta_user = ""
+    if isinstance(payload.get("user"), str):
+        meta_user = payload["user"].strip()
+    elif isinstance(payload.get("metadata"), dict):
+        meta_user = str(payload["metadata"].get("user_id") or "").strip()
+    if meta_user:
+        out["metadata"] = {"user_id": meta_user[:256]}
     stop = payload.get("stop")
     if stop:
         out["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
-    # 推理档位：OpenAI 方言的 reasoning_effort 原样进 IR。IR 容忍该字段
-    # （见 to_openai_request 的档位映射注释），出站再决定怎么翻；
-    # 以前入站不带过去，OpenAI 客户端的档位在第一个转换点就被扔了。
+    # 推理档位：OpenAI 方言的 reasoning_effort 原样进 IR（给 OpenAI 上游用），
+    # 同时翻成 Anthropic 原生 thinking.budget_tokens（给 Anthropic 上游用；
+    # 出站前 _anthropic_outbound 会去掉 reasoning_effort 原文）。
     effort = payload.get("reasoning_effort")
     if isinstance(effort, str) and effort.strip():
-        out["reasoning_effort"] = effort.strip().lower()
+        effort = effort.strip().lower()
+        out["reasoning_effort"] = effort
+        budget = _effort_to_thinking_budget(effort)
+        max_tokens = int(out.get("max_tokens") or 0)
+        # Anthropic 约束：1024 <= budget_tokens < max_tokens；给正文留至少 1024 token，
+        # 否则 max_tokens=4096 + high 会把预算全给思考、正文被截断。
+        if budget and max_tokens >= 2048:
+            budget = min(budget, max_tokens - 1024)
+            if budget >= 1024:
+                out["thinking"] = {"type": "enabled", "budget_tokens": budget}
     return out
 
 
@@ -899,8 +1111,17 @@ def to_anthropic_message(data: dict[str, Any], model: str) -> tuple[dict[str, An
     if not content_blocks:
         content_blocks.append({"type": "text", "text": ""})
     usage = data.get("usage") or {}
-    tokens_in = int(usage.get("prompt_tokens") or 0)
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
     tokens_out = int(usage.get("completion_tokens") or 0)
+    cache_read, cache_creation = cache_from_usage(usage)
+    # IR 统一用 Anthropic 原生口径：input_tokens 只算未命中缓存的输入，
+    # 缓存读/写各自独立成字段（OpenAI 的 prompt_tokens 含 cached，需要扣掉）。
+    fresh_in = max(0, prompt_tokens - cache_read - cache_creation)
+    ir_usage: dict[str, int] = {"input_tokens": fresh_in, "output_tokens": tokens_out}
+    if cache_read:
+        ir_usage["cache_read_input_tokens"] = cache_read
+    if cache_creation:
+        ir_usage["cache_creation_input_tokens"] = cache_creation
     message = {
         "id": f"msg_{uuid.uuid4().hex[:24]}",
         "type": "message",
@@ -909,9 +1130,9 @@ def to_anthropic_message(data: dict[str, Any], model: str) -> tuple[dict[str, An
         "content": content_blocks,
         "stop_reason": _FINISH_REASON_MAP.get(str(choice.get("finish_reason")), "end_turn"),
         "stop_sequence": None,
-        "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+        "usage": ir_usage,
     }
-    return message, tokens_in, tokens_out
+    return message, fresh_in, tokens_out
 
 
 
@@ -939,7 +1160,9 @@ def call_once(
     connection, url = _open(key, path, timeout)
     try:
         if anthropic_side:
-            outbound = {**payload, "stream": False}
+            outbound = _anthropic_outbound({**payload, "stream": False})
+            if getattr(key, "claude_code_relay", False):
+                outbound = ensure_claude_code_body(outbound)
         else:
             outbound = {**to_openai_request(payload), "stream": False}
         body = json.dumps(outbound, ensure_ascii=False).encode("utf-8")
@@ -992,6 +1215,57 @@ def call_once(
         cache_read=cache_read,
         cache_creation=cache_creation,
     )
+
+
+def call_images(
+    key: UpstreamKey,
+    payload: dict[str, Any],
+    timeout: float = 180.0,
+    trace_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """调用上游 /v1/images/generations（OpenAI Images API，原样转发）。
+
+    图像模型按次计费，没有 token usage；只负责把请求送上去并返回上游 JSON。
+    非 200 抛 UpstreamError（与 chat 同语义，便于上层统一转错误码）。
+    """
+    payload = strip_private(payload)
+    outbound = dict(payload)
+    mapping = getattr(key, "model_mapping", {}) or {}
+    model = str(outbound.get("model") or "")
+    if model and model in mapping:
+        outbound["model"] = mapping[model]
+    connection, url = _open(key, "/images/generations", timeout)
+    try:
+        body = json.dumps(outbound, ensure_ascii=False).encode("utf-8")
+        headers = _auth_headers(
+            key, accept_sse=False, trace_headers=trace_headers,
+            protocol=PROTOCOL_OPENAI_CHAT,
+        )
+        headers["Content-Length"] = str(len(body))
+        connection.request("POST", url, body=body, headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise UpstreamError(
+                response.status,
+                _read_error(response),
+                _retryable(response.status),
+                _retry_after(response),
+            )
+        raw = response.read()
+    except (OSError, ssl.SSLError) as exc:
+        connpool.mark_dead(connection)
+        raise UpstreamError(0, f"连接上游失败：{exc}", retryable=True) from exc
+    except UpstreamError:
+        connpool.release(connection, reusable=True)
+        raise
+    connpool.release(connection, reusable=True)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpstreamError(0, f"上游返回的不是合法 JSON：{exc}", retryable=True) from exc
+    if not isinstance(data, dict):
+        raise UpstreamError(0, "上游返回的图像结果格式异常", retryable=True)
+    return data
 
 
 def call_embeddings(
@@ -1086,7 +1360,10 @@ def _stream_anthropic(
     tokens_in = tokens_out = 0
     cache_read = cache_creation = 0
     try:
-        body = json.dumps({**payload, "stream": True}, ensure_ascii=False).encode("utf-8")
+        outbound = _anthropic_outbound({**payload, "stream": True})
+        if getattr(key, "claude_code_relay", False):
+            outbound = ensure_claude_code_body(outbound)
+        body = json.dumps(outbound, ensure_ascii=False).encode("utf-8")
         headers = _auth_headers(
             key, accept_sse=True, trace_headers=trace_headers, protocol=PROTOCOL_ANTHROPIC
         )
@@ -1391,6 +1668,12 @@ def _stream_openai_as_anthropic(
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
             )
             yield ("content_block_stop", {"type": "content_block_stop", "index": 0})
+        fresh_in = max(0, tokens_in - cache_read - cache_creation)
+        delta_usage: dict[str, int] = {"input_tokens": fresh_in, "output_tokens": tokens_out}
+        if cache_read:
+            delta_usage["cache_read_input_tokens"] = cache_read
+        if cache_creation:
+            delta_usage["cache_creation_input_tokens"] = cache_creation
         yield (
             "message_delta",
             {
@@ -1399,11 +1682,9 @@ def _stream_openai_as_anthropic(
                     "stop_reason": _FINISH_REASON_MAP.get(finish_reason, "end_turn"),
                     "stop_sequence": None,
                 },
-                # 关键：把 input_tokens 一并带上。OpenAI 兼容上游的 usage 只在**流尾**
-                # 那个 chunk 里给（prompt_tokens/completion_tokens），而 message_start
-                # 早已发出、里面的 input_tokens 只能是 0。若这里不带，下游 openai_chunks
-                # 从 message_start 取 prompt_tokens 就永远是 0（实测 new-api 对照暴露）。
-                "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+                # 关键：把 input_tokens 一并带上（Anthropic 原生口径：只含未命中缓存的输入）。
+                # OpenAI 兼容上游的 usage 只在**流尾**那个 chunk 里给，message_start 早已发出。
+                "usage": delta_usage,
             },
         )
         yield ("message_stop", {"type": "message_stop"})
@@ -1426,10 +1707,11 @@ def _stream_openai_as_anthropic(
     # 占比极小，不值得冒这个风险。
     connpool.mark_dead(connection)
     if on_usage:
+        fresh_in = max(0, tokens_in - cache_read - cache_creation)
         try:
-            on_usage(tokens_in, tokens_out, cache_read, cache_creation, (0, 0, 0))
+            on_usage(fresh_in, tokens_out, cache_read, cache_creation, (0, 0, 0))
         except TypeError:
-            on_usage(tokens_in, tokens_out, cache_read, cache_creation)
+            on_usage(fresh_in, tokens_out, cache_read, cache_creation)
 
 
 def peek_first(events: Iterator[tuple[str, dict[str, Any]]]) -> tuple[tuple[str, dict[str, Any]], Iterator[tuple[str, dict[str, Any]]]]:

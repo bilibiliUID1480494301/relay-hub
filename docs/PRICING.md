@@ -109,7 +109,7 @@ new-api 用 `model_ratio`（相对基准价的倍率）+ `completion_ratio` + �
 
 ```json
 {
-  "label": "linkcloud",
+  "label": "upstream-a",
   "protocol": "openai-responses",
   "price_in_per_1k": 0.5,          // 兜底：未列出的模型用这个
   "price_out_per_1k": 2.0,

@@ -174,6 +174,9 @@ def _message(data: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
     # Gemini 的隐式缓存命中量：不映射的话缓存统计与成本会恒为 0。
     cached = int(usage.get("cachedContentTokenCount") or 0)
     stop = "tool_use" if any(b.get("type") == "tool_use" for b in blocks) else "end_turn"
+    # IR 统一用 Anthropic 原生口径：input_tokens 只算未命中缓存的输入
+    # （Gemini 的 promptTokenCount 含 cachedContentTokenCount，需要扣掉）。
+    fresh_in = max(0, tokens_in - cached)
     message = {
         "id": f"msg_{uuid.uuid4().hex[:24]}",
         "type": "message",
@@ -183,12 +186,12 @@ def _message(data: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
         "stop_reason": stop,
         "stop_sequence": None,
         "usage": {
-            "input_tokens": tokens_in,
+            "input_tokens": fresh_in,
             "output_tokens": tokens_out,
             **({"cache_read_input_tokens": cached} if cached else {}),
         },
     }
-    return message, tokens_in, tokens_out
+    return message, fresh_in, tokens_out
 
 
 def _base(key: UpstreamKey) -> str:
@@ -238,7 +241,7 @@ def stream(
     body = json.dumps(to_gemini_request(payload, model), ensure_ascii=False).encode("utf-8")
     url = f"{_base(key)}/v1beta/models/{model}:streamGenerateContent?alt=sse"
     connection, parts = _open(url, timeout)
-    tokens_in = tokens_out = 0
+    tokens_in = tokens_out = cached = 0
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
     yield "message_start", {
         "type": "message_start",
@@ -272,6 +275,7 @@ def stream(
             if usage:
                 tokens_in = int(usage.get("promptTokenCount") or tokens_in)
                 tokens_out = int(usage.get("candidatesTokenCount") or tokens_out)
+                cached = int(usage.get("cachedContentTokenCount") or cached)
             candidates = body_of.get("candidates") or []
             if not candidates:
                 continue
@@ -323,14 +327,21 @@ def stream(
         connection.close()
     if started:
         yield "content_block_stop", {"type": "content_block_stop", "index": 0}
+    fresh_in = max(0, tokens_in - cached)
+    delta_usage = {"output_tokens": tokens_out, "input_tokens": fresh_in}
+    if cached:
+        delta_usage["cache_read_input_tokens"] = cached
     yield "message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-        "usage": {"output_tokens": tokens_out, "input_tokens": tokens_in},
+        "usage": delta_usage,
     }
     yield "message_stop", {"type": "message_stop"}
     if on_usage:
-        on_usage(tokens_in, tokens_out)
+        try:
+            on_usage(fresh_in, tokens_out, cached, 0)
+        except TypeError:
+            on_usage(fresh_in, tokens_out)
 
 
 # ---------------------------------------------------------------- 入站（客户端用 Gemini 原生协议调我们）

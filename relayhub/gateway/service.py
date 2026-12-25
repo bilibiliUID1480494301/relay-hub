@@ -85,14 +85,20 @@ from .tokens import (
 from .upstream import (
     UpstreamError,
     cache_from_usage,
+    call_images,
     to_anthropic_request,
     tool_usage_from_usage,
 )
+from .pool import PROTOCOL_IMAGES, key_speaks_model
 from .users import RedeemStore, UserError, UserStore
 from .users import can as user_can
 from . import users as users_module
 
 ANTHROPIC_VERSION = "2023-06-01"
+# test 令牌的图像端点合成应答（1x1 透明 PNG）
+_TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
 
 # 回错误响应前愿意读掉多少未读请求体。超出的直接放弃（大包体被拒时
 # 宁可让客户端看到一次 RST，也不为了一个 401 去读 10MB）。
@@ -284,7 +290,24 @@ _FINISH_REASON_FROM_ANTHROPIC = {
     "max_tokens": "length",
     "stop_sequence": "stop",
     "tool_use": "tool_calls",
+    # Anthropic 较新的 stop_reason：不映射的话一律退化成 stop，客户端分不清
+    # 「内容被安全策略拒绝」与「正常答完」，也不知道上下文超窗被截断。
+    "pause_turn": "stop",
+    "refusal": "content_filter",
+    "model_context_window_exceeded": "length",
 }
+
+
+def _ir_usage_totals(usage: dict[str, Any]) -> tuple[int, int, int, int]:
+    """IR usage（Anthropic 原生口径）→ (fresh_in, cache_read, cache_creation, out)。
+
+    IR 统一约定：input_tokens 只含未命中缓存的输入，缓存读/写各自独立字段。
+    OpenAI/Responses 客户端要的 prompt/input_tokens 是「总输入」，需要加回来。
+    """
+    fresh = int(usage.get("input_tokens") or 0)
+    out = int(usage.get("output_tokens") or 0)
+    cache_read, cache_creation = cache_from_usage(usage)
+    return fresh, cache_read, cache_creation, out
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -302,9 +325,13 @@ def openai_completion(model: str, message: dict[str, Any]) -> dict[str, Any]:
     所以「给 OpenAI 客户端的那一份」只能在这一层降级生成。
     message 里若含 tool_use 块，要还原成 OpenAI 的 tool_calls。
     """
-    usage = message.get("usage") or {}
-    tokens_in = int(usage.get("input_tokens") or 0)
-    tokens_out = int(usage.get("output_tokens") or 0)
+    fresh_in, cache_read, cache_creation, tokens_out = _ir_usage_totals(
+        message.get("usage") or {}
+    )
+    # OpenAI 的 prompt_tokens 是总输入（含缓存读/写）；缓存命中另放
+    # prompt_tokens_details.cached_tokens——之前直接透传 IR 的 input_tokens，
+    # 命中缓存时客户端看到的 prompt_tokens 会严重少算。
+    prompt_tokens = fresh_in + cache_read + cache_creation
     text = _message_text(message)
     # 思维链必须回传给 OpenAI 客户端（reasoning_content）：上游给的是它，
     # 对 OpenAI 客户端丢掉的话，非流式响应会比上游少一整段；流式更是会
@@ -352,9 +379,10 @@ def openai_completion(model: str, message: dict[str, Any]) -> dict[str, Any]:
             }
         ],
         "usage": {
-            "prompt_tokens": tokens_in,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": tokens_out,
-            "total_tokens": tokens_in + tokens_out,
+            "total_tokens": prompt_tokens + tokens_out,
+            "prompt_tokens_details": {"cached_tokens": cache_read},
         },
     }
 
@@ -409,7 +437,7 @@ def _responses_content_parts(content):
 def responses_to_chat(body):
     """Responses 请求 → OpenAI chat 请求（随后走 to_anthropic_request 归一化）。
 
-    input 支持 string 与 items 列表（message / function_call_output）；
+    input 支持 string 与 items 列表（message / function_call / function_call_output）；
     instructions 映射为 system；max_output_tokens 映射为 max_tokens；
     `input_image` 图片块翻成 image_url parts（不静默丢）；
     `reasoning.effort` 映射为 reasoning_effort（查表卡死只会让档位莫名不生效）。
@@ -426,9 +454,39 @@ def responses_to_chat(body):
                 msgs.append({"role": "user", "content": str(item)})
                 continue
             itype = item.get("type", "message")
+            if itype == "function_call":
+                # 多轮工具调用：上一轮 assistant 的 function_call 必须变回
+                # assistant.tool_calls，否则下一轮模型看不到自己调过什么。
+                args = item.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args or {}, ensure_ascii=False)
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": str(item.get("call_id") or item.get("id") or ""),
+                                "type": "function",
+                                "function": {
+                                    "name": str(item.get("name") or ""),
+                                    "arguments": args,
+                                },
+                            }
+                        ],
+                    }
+                )
+                continue
             if itype == "function_call_output":
+                output = item.get("output")
+                if isinstance(output, list):
+                    content = _responses_content_parts(output)
+                elif isinstance(output, dict):
+                    content = json.dumps(output, ensure_ascii=False)
+                else:
+                    content = str(output or "")
                 msgs.append({"role": "tool", "tool_call_id": str(item.get("call_id") or ""),
-                             "content": str(item.get("output") or "")})
+                             "content": content})
                 continue
             if itype in ("reasoning", "item_reference"):
                 continue  # 网关不存推理态，安全丢弃
@@ -460,27 +518,65 @@ def responses_to_chat(body):
 
 
 def responses_completion(model, message):
-    """Anthropic message（网关 IR）→ Responses 非流式应答。"""
-    usage = message.get("usage") or {}
-    tokens_in = int(usage.get("input_tokens") or 0)
-    tokens_out = int(usage.get("output_tokens") or 0)
+    """Anthropic message（网关 IR）→ Responses 非流式应答。
+
+    不再只回文本：reasoning（thinking 块）与 tool_use（function_call 项）都要
+    还原——之前 tool_use 被整段丢掉，Responses 客户端拿到空回复、工具调用静默失效。
+    """
+    fresh_in, cache_read, cache_creation, tokens_out = _ir_usage_totals(
+        message.get("usage") or {}
+    )
+    prompt_tokens = fresh_in + cache_read + cache_creation
+    blocks = message.get("content") or []
     text = _message_text(message)
+    reasoning = "".join(
+        str(block.get("thinking") or "")
+        for block in blocks
+        if isinstance(block, dict) and block.get("type") == "thinking"
+    )
+    tool_uses = [
+        block
+        for block in blocks
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    ]
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
+    output = []
+    if reasoning:
+        output.append({
+            "type": "reasoning", "id": "rs_" + uuid.uuid4().hex[:20],
+            "summary": [{"type": "summary_text", "text": reasoning}],
+        })
+    if text or not tool_uses:
+        output.append({
+            "type": "message", "id": mid, "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    for block in tool_uses:
+        output.append({
+            "type": "function_call",
+            "id": "fc_" + uuid.uuid4().hex[:20],
+            "call_id": str(block.get("id") or ""),
+            "name": str(block.get("name") or ""),
+            "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False),
+            "status": "completed",
+        })
     return {
         "id": rid,
         "object": "response",
         "created_at": int(time.time()),
         "status": "completed",
         "model": model,
-        "output": [{
-            "type": "message", "id": mid, "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        }],
+        "output": output,
         "output_text": text,
-        "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out,
-                  "total_tokens": tokens_in + tokens_out},
+        "usage": {
+            "input_tokens": prompt_tokens,
+            "output_tokens": tokens_out,
+            "total_tokens": prompt_tokens + tokens_out,
+            "input_tokens_details": {"cached_tokens": cache_read},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
         "parallel_tool_calls": True,
     }
 
@@ -488,74 +584,252 @@ def responses_completion(model, message):
 def responses_chunks(model, events):
     """Anthropic 事件流 → Responses SSE (event, payload) 序列（真增量）。
 
-    事件序：response.created → output_item.added → content_part.added →
-    每个 text_delta 一个 response.output_text.delta → text/part/item.done →
-    response.completed（带 usage）。
+    支持文本、思维链（reasoning summary）与工具调用（function_call），
+    按内容块出现顺序分配 output_index；usage 在 response.completed 里给出
+    总输入（含缓存）与 cached_tokens。
     """
     rid = "resp_" + uuid.uuid4().hex[:24]
-    mid = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
     seq = 0
-    buf = ""
-    tokens_in = tokens_out = 0
+    fresh_in = cache_read = cache_creation = tokens_out = 0
 
     def ev(name, payload):
         nonlocal seq
         seq += 1
         return (name, {"type": name, "sequence_number": seq, **payload})
 
-    def resp_stub(status):
+    def resp_stub(status, output=None):
         return {"id": rid, "object": "response", "created_at": created,
-                "status": status, "model": model, "output": [],
-                "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out,
-                          "total_tokens": tokens_in + tokens_out}}
+                "status": status, "model": model, "output": output or [],
+                "usage": {
+                    "input_tokens": fresh_in + cache_read + cache_creation,
+                    "output_tokens": tokens_out,
+                    "total_tokens": fresh_in + cache_read + cache_creation + tokens_out,
+                }}
 
     yield ev("response.created", {"response": resp_stub("in_progress")})
     yield ev("response.in_progress", {"response": resp_stub("in_progress")})
-    yield ev("response.output_item.added", {
-        "output_index": 0,
-        "item": {"type": "message", "id": mid, "role": "assistant",
-                 "status": "in_progress", "content": []},
-    })
-    yield ev("response.content_part.added", {
-        "item_id": mid, "output_index": 0, "content_index": 0,
-        "part": {"type": "output_text", "text": "", "annotations": []},
-    })
+
+    # 各内容块的状态机：block index → 记录
+    items: list[dict[str, Any]] = []          # 完成后的 output 项（按 output_index）
+    text_item: dict[str, Any] | None = None
+    thinking_item: dict[str, Any] | None = None
+    tools: dict[int, dict[str, Any]] = {}
+
+    def new_output_index() -> int:
+        return len(items)
+
     for name, payload in events:
         if name == "message_start":
             u = (payload.get("message") or {}).get("usage") or {}
-            tokens_in = int(u.get("input_tokens") or 0)
+            fresh_in = int(u.get("input_tokens") or 0)
+            tokens_out = int(u.get("output_tokens") or 0)
+            cr, cc = cache_from_usage(u)
+            cache_read, cache_creation = cr, cc
+        elif name == "content_block_start":
+            block = payload.get("content_block") or {}
+            idx = int(payload.get("index") or 0)
+            if block.get("type") == "tool_use":
+                oi = new_output_index()
+                item_id = "fc_" + uuid.uuid4().hex[:20]
+                entry = {
+                    "index": oi, "item_id": item_id,
+                    "call_id": str(block.get("id") or ""),
+                    "name": str(block.get("name") or ""),
+                    "arguments": "", "done": False,
+                }
+                tools[idx] = entry
+                items.append({"type": "function_call", "pending": entry})
+                yield ev("response.output_item.added", {
+                    "output_index": oi,
+                    "item": {
+                        "type": "function_call", "id": item_id,
+                        "call_id": entry["call_id"], "name": entry["name"],
+                        "arguments": "", "status": "in_progress",
+                    },
+                })
         elif name == "content_block_delta":
-            d = payload.get("delta") or {}
-            if d.get("type") == "text_delta":
-                piece = d.get("text") or ""
-                buf += piece
+            delta = payload.get("delta") or {}
+            dtype = delta.get("type")
+            if dtype == "text_delta" and delta.get("text"):
+                piece = str(delta["text"])
+                if text_item is None:
+                    oi = new_output_index()
+                    mid = "msg_" + uuid.uuid4().hex[:20]
+                    text_item = {"index": oi, "id": mid, "text": ""}
+                    items.append({"type": "message", "pending": text_item})
+                    yield ev("response.output_item.added", {
+                        "output_index": oi,
+                        "item": {"type": "message", "id": mid, "role": "assistant",
+                                 "status": "in_progress", "content": []},
+                    })
+                    yield ev("response.content_part.added", {
+                        "item_id": mid, "output_index": oi, "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })
+                text_item["text"] += piece
                 yield ev("response.output_text.delta", {
-                    "item_id": mid, "output_index": 0, "content_index": 0,
-                    "delta": piece,
+                    "item_id": text_item["id"], "output_index": text_item["index"],
+                    "content_index": 0, "delta": piece,
+                })
+            elif dtype == "thinking_delta" and delta.get("thinking"):
+                piece = str(delta["thinking"])
+                if thinking_item is None:
+                    oi = new_output_index()
+                    rsid = "rs_" + uuid.uuid4().hex[:20]
+                    thinking_item = {"index": oi, "id": rsid, "text": ""}
+                    items.append({"type": "reasoning", "pending": thinking_item})
+                    yield ev("response.output_item.added", {
+                        "output_index": oi,
+                        "item": {"type": "reasoning", "id": rsid, "summary": []},
+                    })
+                    yield ev("response.reasoning_summary_part.added", {
+                        "item_id": rsid, "output_index": oi, "summary_index": 0,
+                        "part": {"type": "summary_text", "text": ""},
+                    })
+                thinking_item["text"] += piece
+                yield ev("response.reasoning_summary_text.delta", {
+                    "item_id": thinking_item["id"], "output_index": thinking_item["index"],
+                    "summary_index": 0, "delta": piece,
+                })
+            elif dtype == "input_json_delta":
+                ai = int(payload.get("index") or 0)
+                entry = tools.get(ai)
+                if entry is not None:
+                    part = str(delta.get("partial_json") or "")
+                    entry["arguments"] += part
+                    yield ev("response.function_call_arguments.delta", {
+                        "item_id": entry["item_id"], "output_index": entry["index"],
+                        "delta": part,
+                    })
+        elif name == "content_block_stop":
+            idx = int(payload.get("index") or 0)
+            entry = tools.get(idx)
+            if entry is not None and not entry["done"]:
+                entry["done"] = True
+                yield ev("response.function_call_arguments.done", {
+                    "item_id": entry["item_id"], "output_index": entry["index"],
+                    "arguments": entry["arguments"],
+                })
+                yield ev("response.output_item.done", {
+                    "output_index": entry["index"],
+                    "item": {
+                        "type": "function_call", "id": entry["item_id"],
+                        "call_id": entry["call_id"], "name": entry["name"],
+                        "arguments": entry["arguments"], "status": "completed",
+                    },
                 })
         elif name == "message_delta":
             u = payload.get("usage") or {}
-            tokens_out = int(u.get("output_tokens") or tokens_out)
-    yield ev("response.output_text.done", {
-        "item_id": mid, "output_index": 0, "content_index": 0, "text": buf,
-    })
-    yield ev("response.content_part.done", {
-        "item_id": mid, "output_index": 0, "content_index": 0,
-        "part": {"type": "output_text", "text": buf, "annotations": []},
-    })
-    yield ev("response.output_item.done", {
-        "output_index": 0,
-        "item": {"type": "message", "id": mid, "role": "assistant",
-                 "status": "completed",
-                 "content": [{"type": "output_text", "text": buf, "annotations": []}]},
-    })
-    done = resp_stub("completed")
-    done["output"] = [{
-        "type": "message", "id": mid, "role": "assistant", "status": "completed",
-        "content": [{"type": "output_text", "text": buf, "annotations": []}],
-    }]
-    done["output_text"] = buf
+            if u.get("input_tokens") is not None:
+                fresh_in = max(fresh_in, int(u.get("input_tokens") or 0))
+            if u.get("output_tokens") is not None:
+                tokens_out = int(u.get("output_tokens") or 0)
+            cr, cc = cache_from_usage(u)
+            if cr:
+                cache_read = cr
+            if cc:
+                cache_creation = cc
+
+    # 收尾：未 stop 的工具块补 done 事件
+    for idx in sorted(tools):
+        entry = tools[idx]
+        if not entry["done"]:
+            entry["done"] = True
+            yield ev("response.function_call_arguments.done", {
+                "item_id": entry["item_id"], "output_index": entry["index"],
+                "arguments": entry["arguments"],
+            })
+            yield ev("response.output_item.done", {
+                "output_index": entry["index"],
+                "item": {
+                    "type": "function_call", "id": entry["item_id"],
+                    "call_id": entry["call_id"], "name": entry["name"],
+                    "arguments": entry["arguments"], "status": "completed",
+                },
+            })
+    # 文本块收尾（若整条流没有任何输出，兜底补一个空文本消息）
+    if text_item is None and thinking_item is None and not tools:
+        oi = new_output_index()
+        mid = "msg_" + uuid.uuid4().hex[:20]
+        text_item = {"index": oi, "id": mid, "text": ""}
+        items.append({"type": "message", "pending": text_item})
+        yield ev("response.output_item.added", {
+            "output_index": oi,
+            "item": {"type": "message", "id": mid, "role": "assistant",
+                     "status": "in_progress", "content": []},
+        })
+        yield ev("response.content_part.added", {
+            "item_id": mid, "output_index": oi, "content_index": 0,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        })
+    if thinking_item is not None:
+        yield ev("response.reasoning_summary_text.done", {
+            "item_id": thinking_item["id"], "output_index": thinking_item["index"],
+            "summary_index": 0, "text": thinking_item["text"],
+        })
+        yield ev("response.reasoning_summary_part.done", {
+            "item_id": thinking_item["id"], "output_index": thinking_item["index"],
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": thinking_item["text"]},
+        })
+        yield ev("response.output_item.done", {
+            "output_index": thinking_item["index"],
+            "item": {"type": "reasoning", "id": thinking_item["id"],
+                     "summary": [{"type": "summary_text", "text": thinking_item["text"]}]},
+        })
+    if text_item is not None:
+        yield ev("response.output_text.done", {
+            "item_id": text_item["id"], "output_index": text_item["index"],
+            "content_index": 0, "text": text_item["text"],
+        })
+        yield ev("response.content_part.done", {
+            "item_id": text_item["id"], "output_index": text_item["index"],
+            "content_index": 0,
+            "part": {"type": "output_text", "text": text_item["text"], "annotations": []},
+        })
+        yield ev("response.output_item.done", {
+            "output_index": text_item["index"],
+            "item": {"type": "message", "id": text_item["id"], "role": "assistant",
+                     "status": "completed",
+                     "content": [{"type": "output_text", "text": text_item["text"],
+                                  "annotations": []}]},
+        })
+
+    # 组装最终 output（按 output_index 顺序）
+    final_output: list[dict[str, Any]] = []
+    for item in items:
+        pending = item.get("pending") or {}
+        if item["type"] == "message":
+            final_output.append({
+                "type": "message", "id": pending["id"], "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": pending["text"],
+                             "annotations": []}],
+            })
+        elif item["type"] == "reasoning":
+            final_output.append({
+                "type": "reasoning", "id": pending["id"],
+                "summary": [{"type": "summary_text", "text": pending["text"]}],
+            })
+        else:
+            entry = pending
+            final_output.append({
+                "type": "function_call", "id": entry["item_id"],
+                "call_id": entry["call_id"], "name": entry["name"],
+                "arguments": entry["arguments"], "status": "completed",
+            })
+    done = resp_stub("completed", final_output)
+    done["output_text"] = "".join(
+        str(p.get("text") or "") for p in ([text_item] if text_item else [])
+    )
+    done["usage"] = {
+        "input_tokens": fresh_in + cache_read + cache_creation,
+        "output_tokens": tokens_out,
+        "total_tokens": fresh_in + cache_read + cache_creation + tokens_out,
+        "input_tokens_details": {"cached_tokens": cache_read},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
     yield ev("response.completed", {"response": done})
 
 
@@ -588,6 +862,7 @@ def openai_chunks(
 
     yield chunk({"role": "assistant", "content": ""})
     tokens_in = tokens_out = 0
+    cache_read = cache_creation = 0
     finish_reason = "stop"
     # Anthropic content 块索引 → OpenAI tool_calls 索引（文本块不占 tool_calls）
     tool_index_map: dict[int, int] = {}
@@ -597,6 +872,9 @@ def openai_chunks(
             usage = (payload.get("message") or {}).get("usage") or {}
             tokens_in = int(usage.get("input_tokens") or 0)
             tokens_out = int(usage.get("output_tokens") or 0)
+            cr, cc = cache_from_usage(usage)
+            if cr or cc:
+                cache_read, cache_creation = cr, cc
         elif name == "content_block_start":
             block = payload.get("content_block") or {}
             if block.get("type") == "tool_use":
@@ -648,17 +926,22 @@ def openai_chunks(
             # Anthropic 上游则在 message_start 已给。两处都收，取最大值兜住。
             tokens_in = max(tokens_in, int(usage.get("input_tokens") or 0))
             tokens_out = max(tokens_out, int(usage.get("output_tokens") or 0))
+            cr, cc = cache_from_usage(usage)
+            if cr or cc:
+                cache_read, cache_creation = cr, cc
         elif name == "error":
             error = payload.get("error") or {}
             raise ChannelError(str(error.get("message") or payload))
     yield chunk({}, finish_reason)
+    prompt_tokens = tokens_in + cache_read + cache_creation
     yield chunk(
         {},
         None,
         usage={
-            "prompt_tokens": tokens_in,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": tokens_out,
-            "total_tokens": tokens_in + tokens_out,
+            "total_tokens": prompt_tokens + tokens_out,
+            "prompt_tokens_details": {"cached_tokens": cache_read},
         },
     )
 
@@ -983,15 +1266,34 @@ def _panel_bg_css() -> str:
         )
     if image:
         css += f"background-image:url('{image}');"
-    mobile = wp.get("mobile_image") or ""
-    if mobile:
-        # 手机上用竖屏专用图；!important 压过轮换脚本写的内联 background-image
-        css += (
-            "@media (max-width:768px){body{background-image:url('" + mobile + "') !important;"
-            "background-size:cover;background-repeat:no-repeat;"
-            "background-attachment:scroll;background-position:center top;}}"
-        )
     return css or _DEFAULT_BG
+
+
+def _panel_mobile_css() -> str:
+    """窄屏（≤768px）专用移动端壁纸媒体查询。
+
+    必须作为独立 <style> 注入：`_panel_bg_css` 的返回值是塞在模板
+    `body{ ... __THEME_BG__ ... }` 声明块里的，把 @media 拼进去会变成
+    `body{ ... @media (max-width:768px){body{...}} ... }` 的非法嵌套，
+    整条媒体查询失效 → 手机上仍显示桌面图（缩放大半张脸）。
+    """
+    try:
+        cfg = json.loads(paths.webui_theme_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    wp = wallpaper_module.normalize(cfg)
+    mobile = wp.get("mobile_image") or ""
+    if not mobile:
+        return ""
+    # 固定层（position:fixed）按视口定尺寸：长页面滚动时壁纸不会被按整页高度
+    # 拉伸放大（scroll+cover 在模型广场/日志这种长页面会只剩一撮头发）。
+    # z-index:-1 的 ::before 在内容之下、body 自身背景之上 → 先清掉 body 图。
+    return (
+        "@media (max-width:768px){body{background-image:none !important}"
+        "body::before{content:\"\";position:fixed;inset:0;z-index:-1;pointer-events:none;"
+        "background-image:url('" + mobile + "') !important;background-size:cover;"
+        "background-repeat:no-repeat;background-position:center top;}}"
+    )
 
 
 _BLUR_LAYER_CSS = (
@@ -1033,6 +1335,14 @@ def _apply_panel_theme(html: str) -> str:
     cfg = _panel_wallpaper()
     script = wallpaper_module.rotate_script(cfg)
     html = html.replace("__THEME_BG__", bg, 1)
+    # 移动端壁纸媒体查询：独立 <style>（不能嵌进 body{} 声明块里）
+    mobile_css = _panel_mobile_css()
+    if mobile_css:
+        html = html.replace(
+            "</head>",
+            "<style id=\"rh-wallpaper-mobile\">" + mobile_css + "</style></head>",
+            1,
+        )
     custom_bg = "background-color:" in bg
     html = html.replace("</head>", _dark_scheme_css(custom_bg) + "</head>", 1)
     if cfg.get("images"):
@@ -1671,7 +1981,9 @@ function renderMarket(){
     }
     return '<div class="mcard">'
       +'<div class="mtop"><span style="width:9px;height:9px;border-radius:50%;background:'+dot+';flex:0 0 auto"></span>'
-      +'<span class="mname" title="'+esc(m.model)+'">'+esc(m.model)+'</span></div>'
+      +'<span class="mname" title="'+esc(m.model)+'">'+esc(m.model)+'</span>'
+      +((m.tags||[]).map(function(t){return '<span style="font-size:11px;line-height:1.5;padding:0 6px;border-radius:999px;background:rgba(46,158,107,.14);color:#2e7d5b;flex:0 0 auto">'+esc(t)+'</span>';}).join(''))
+      +'</div>'
       +'<span class="sub">'+esc(src)+(m.warm?'':' · 冷却中')+'</span>'
       +(m.intro?'<p class="sub" style="white-space:normal;margin:2px 0 4px;line-height:1.5">'+esc(m.intro)+'</p>':'')
       +priceRows
@@ -3631,6 +3943,20 @@ class RelayHandler(_AdminHandler):
         }
         self._send_json(200, payload)
 
+    def _is_claude_code_client(self) -> bool:
+        """下游是否 Claude Code 客户端（User-Agent claude-cli/* + 客户端标识）。
+
+        仅对 client_policy=claude-code 的分组生效：上游只放行 Claude Code
+        的号池组，下游同样只让 Claude Code 用，避免普通 API 调用绕过限制。
+        """
+        ua = str(self.headers.get("User-Agent") or "")
+        if not ua.lower().startswith("claude-cli/"):
+            return False
+        if str(self.headers.get("x-app") or "").lower() == "cli":
+            return True
+        beta = str(self.headers.get("anthropic-beta") or "").lower()
+        return "claude-code" in beta
+
     def _authenticate(self, dialect: str = "anthropic") -> tuple[bool, DownstreamToken | None]:
         """鉴权并返回本次请求的身份。
 
@@ -4643,12 +4969,14 @@ class RelayHandler(_AdminHandler):
         "openai-responses": "openai-response",
         "anthropic-messages": "anthropic",
         "gemini-api": "gemini",
+        "openai-images": "image-generation",
     }
     _ENDPOINT_PATHS = {
         "openai": "/v1/chat/completions",
         "openai-response": "/v1/responses",
         "anthropic": "/v1/messages",
         "gemini": "/v1beta/models/{model}:generateContent",
+        "image-generation": "/v1/images/generations",
     }
 
     def _public_pricing(self) -> None:
@@ -4789,7 +5117,8 @@ class RelayHandler(_AdminHandler):
 
         supported_endpoint = {
             ep: {"path": self._ENDPOINT_PATHS[ep], "method": "POST"}
-            for ep in ("openai", "openai-response", "anthropic", "gemini")
+            for ep in ("openai", "openai-response", "anthropic", "gemini",
+                       "image-generation")
             if ep in used_eps
         }
         self._send_json(200, {
@@ -4801,6 +5130,9 @@ class RelayHandler(_AdminHandler):
             "supported_endpoint": supported_endpoint,
             "model_order": [m for m in models_order],
             "time_rules": list(getattr(pool, "time_rules_raw", []) or []) if pool else [],
+            "group_client_policy": dict(
+                getattr(pool, "client_policies", {}) or {}
+            ) if pool else {},
             "pricing_version": int(time.time()),
         })
 
@@ -4962,6 +5294,7 @@ class RelayHandler(_AdminHandler):
                 "long_ctx": rate["long_ctx"],
                 "intro": str(meta.get("intro") or ""),
                 "vendor": str(meta.get("vendor") or self._vendor_of(m)),
+                "tags": list(meta.get("tags") or []),
                 "peak_now": rate["tm"] > 1.0,
                 "off_peak": rate["tm"] < 1.0,
                 "time_multiplier": round(rate["tm"], 4),
@@ -5759,6 +6092,9 @@ class RelayHandler(_AdminHandler):
         if path == "/v1/embeddings":
             self._handle_embeddings()
             return
+        if path == "/v1/images/generations":
+            self._handle_image_generation()
+            return
         if path == "/mcp":
             self._handle_mcp()
             return
@@ -5999,6 +6335,28 @@ class RelayHandler(_AdminHandler):
                 ok=False, status=403, reason="token model restriction",
             )
             return
+
+        # 分组客户端策略：上游只放行 Claude Code 的号池组，下游也只让
+        # Claude Code 客户端用——否则普通 API 调用会绕过上游的客户端限制。
+        if identity is not None and self.users is not None:
+            _upool = self.users.pool
+            _grp = str(getattr(identity, "channel_group", "") or "")
+            if not _grp and getattr(identity, "user_id", ""):
+                _owner = _upool.get(identity.user_id)
+                _grp = str(getattr(_owner, "group", "") or "") if _owner is not None else ""
+            _policy = _upool.client_policy_for(_grp) if _grp else ""
+            if _policy == "claude-code" and not self._is_claude_code_client():
+                self._error(
+                    403,
+                    "该分组仅限 Claude Code 客户端使用（请用 Claude Code 指向本站 /v1/messages）",
+                    "permission_error",
+                    dialect,
+                )
+                self._log_request(
+                    started=started, dialect=dialect, model=model, identity=identity,
+                    ok=False, status=403, reason="claude code client required",
+                )
+                return
 
         # 限额准入（日配额 + RPM）。对所有令牌身份生效——公网上被打得最狠的
         # 恰恰是 test 令牌，它们最需要限流。放在模型校验之后：打错模型名的请求
@@ -6323,6 +6681,206 @@ class RelayHandler(_AdminHandler):
         finally:
             conn.close()
 
+    def _handle_image_generation(self) -> None:
+        """/v1/images/generations：OpenAI 图像生成端点（原样转发上游）。
+
+        图像模型按次计费（per_call，不按 token）；复用 chat 的鉴权 / 令牌模型
+        白名单 / 分组隔离 / 客户端策略 / 日配额 / RPM / 额度准入。
+        test 令牌回 1x1 合成图，绝不触上游。
+        """
+        started = time.monotonic()
+        dialect = "openai"
+        authorized, identity = self._authenticate(dialect)
+        if not authorized:
+            self._log_request(
+                started=started, dialect=dialect, identity=None,
+                ok=False, status=401, reason="unauthorized",
+            )
+            return
+        body = self._read_json(dialect)
+        if body is None:
+            self._log_request(
+                started=started, dialect=dialect, identity=identity,
+                ok=False, status=400, reason="invalid json",
+            )
+            return
+        model = str(body.get("model") or "")
+        if not model:
+            self._error(400, "缺少 model", dialect=dialect)
+            self._log_request(
+                started=started, dialect=dialect, identity=identity,
+                ok=False, status=400, reason="missing model",
+            )
+            return
+        is_test = identity is not None and identity.scope == SCOPE_TEST
+        group = str(getattr(identity, "channel_group", "") or "") if identity is not None else ""
+        group_arg = group or None
+        if identity is not None and not is_test and not identity.allows(model):
+            self._error(
+                403,
+                f"令牌 {identity.name} 无权使用模型 {model}。该令牌可用：{list(identity.models)}",
+                "permission_error",
+                dialect,
+            )
+            self._log_request(
+                started=started, dialect=dialect, model=model, identity=identity,
+                ok=False, status=403, reason="token model restriction",
+            )
+            return
+        # 分组客户端策略（与 chat 入口一致：Claude Code 专用组不接受普通调用）
+        if identity is not None and self.users is not None:
+            _upool = self.users.pool
+            _grp = group
+            if not _grp and getattr(identity, "user_id", ""):
+                _owner = _upool.get(identity.user_id)
+                _grp = str(getattr(_owner, "group", "") or "") if _owner is not None else ""
+            if _upool.client_policy_for(_grp) == "claude-code" and not self._is_claude_code_client():
+                self._error(
+                    403,
+                    "该分组仅限 Claude Code 客户端使用（请用 Claude Code 指向本站 /v1/messages）",
+                    "permission_error",
+                    dialect,
+                )
+                self._log_request(
+                    started=started, dialect=dialect, model=model, identity=identity,
+                    ok=False, status=403, reason="claude code client required",
+                )
+                return
+        if identity is not None:
+            ok_daily, reason = self.tokens.admit(identity) if self.tokens else (True, "")
+            if not ok_daily:
+                self._record(identity, False)
+                self._error(429, f"令牌 {identity.name} {reason}", "rate_limit_error", dialect)
+                self._log_request(
+                    started=started, dialect=dialect, model=model, identity=identity,
+                    ok=False, status=429, reason="daily quota exceeded",
+                )
+                return
+            if not self.rate_limiter.check(
+                identity.token_hash or identity.token, identity.rpm
+            ):
+                self._error(
+                    429,
+                    f"令牌 {identity.name} 超过每分钟 {identity.rpm} 请求的限额",
+                    "rate_limit_error",
+                    dialect,
+                )
+                self._log_request(
+                    started=started, dialect=dialect, model=model, identity=identity,
+                    ok=False, status=429, reason="rpm limit exceeded",
+                )
+                return
+
+        if is_test:
+            data = {
+                "created": int(time.time()),
+                "data": [{"b64_json": _TINY_PNG_B64}],
+            }
+            self._send_json(200, data)
+            self._log_request(
+                started=started, dialect=dialect, model=model, identity=identity,
+                ok=True, channel=self.test_router.LABEL,
+            )
+            return
+
+        pool = getattr(self.router, "pool", None)
+        candidates: list[Any] = []
+        if pool is not None:
+            try:
+                candidates = [
+                    k for k in pool.candidates(model, group=group_arg)
+                    if key_speaks_model(k, PROTOCOL_IMAGES, model)
+                ]
+            except TypeError:
+                candidates = []
+        if not candidates:
+            try:
+                known = sorted(self.router.models(group=group_arg) or {})
+            except TypeError:
+                known = []
+            self._error(
+                404,
+                f"模型 {model} 不支持图像生成端点（或当前分组没有可用图像渠道）。"
+                f"可用模型：{known[:20]}",
+                "not_found_error",
+                dialect,
+            )
+            self._log_request(
+                started=started, dialect=dialect, model=model, identity=identity,
+                ok=False, status=404, reason="image model not available",
+            )
+            return
+
+        # 额度预扣（按次价；余额不足直接拒，不做透支）
+        pre = 0.0
+        if identity is not None and identity.user_id and self.users:
+            fresh = self.users.pool.get(identity.user_id)
+            if fresh is None or not fresh.enabled:
+                self._error(
+                    401, f"令牌所属用户 {identity.user_id[:8]}… 不存在或已禁用",
+                    "authentication_error", dialect,
+                )
+                self._log_request(
+                    started=started, dialect=dialect, model=model, identity=identity,
+                    ok=False, status=401, reason="panel user disabled",
+                )
+                return
+            est = self.users.pool.cost_of(fresh, 0, 0, ts=started, model=model)
+            if fresh.quota == 0 or (est > 0 and fresh.quota < est):
+                self._error(
+                    429,
+                    f"用户 {fresh.username} 额度不足：本请求预估 {est} 点，"
+                    f"余额 {fresh.quota} 点。请兑换或联系管理员",
+                    "rate_limit_error",
+                    dialect,
+                )
+                self._log_request(
+                    started=started, dialect=dialect, model=model, identity=identity,
+                    ok=False, status=429, reason="quota exhausted (pre-consume)",
+                )
+                return
+            if est > 0 and self.users.pre_consume(identity.user_id, est):
+                pre = est
+
+        trace_headers = {"X-Request-ID": getattr(self, "_current_request_id", "")}
+        data = None
+        key = None
+        last_err = ""
+        for cand in candidates:
+            try:
+                data = call_images(cand, body, timeout=180.0, trace_headers=trace_headers)
+                key = cand
+                break
+            except UpstreamError as exc:
+                last_err = str(exc)
+                continue
+        if data is None or key is None:
+            if pre and identity is not None and self.users:
+                self.users.settle(identity.user_id, pre, 0)
+            self._record(identity, False)
+            self._error(502, f"图像上游调用失败：{last_err[:200]}", "api_error", dialect)
+            self._log_request(
+                started=started, dialect=dialect, model=model, identity=identity,
+                ok=False, status=502, reason=f"image upstream error: {last_err[:120]}",
+            )
+            return
+
+        cost = 0
+        if identity is not None and identity.user_id and self.users:
+            fresh = self.users.pool.get(identity.user_id)
+            if fresh is not None:
+                cost = self.users.pool.cost_of(fresh, 0, 0, ts=started, model=model)
+                self.users.settle(identity.user_id, pre, cost)
+        up_cost = key.upstream_cost(0, 0, ts=started, model=model)
+        up_yuan = money.fmt9(key.upstream_cost_yuan(0, 0, ts=started, model=model))
+        self._record(identity, True)
+        self._log_request(
+            started=started, dialect=dialect, model=model, identity=identity,
+            ok=True, status=200, cost=cost, upstream_cost=up_cost,
+            channel=key.label, upstream_cost_yuan_str=up_yuan,
+        )
+        self._send_json(200, data)
+
     def _handle_embeddings(self) -> None:
         """/v1/embeddings：RAG/文本工具的向量端点（OpenAI 协议形态）。
 
@@ -6607,16 +7165,20 @@ class RelayHandler(_AdminHandler):
             tokens_in, tokens_out = (usage.input, usage.output) if usage else (0, 0)
             cache_read = getattr(usage, "cache_read", 0) if usage else 0
             cache_creation = getattr(usage, "cache_creation", 0) if usage else 0
+            # IR usage 是 Anthropic 原生口径（input 不含缓存读）；计费/对账需要
+            # 含缓存读的总输入（cost_of 会再把 cache_read 拆出去按缓存价算）。
+            bill_in = tokens_in + cache_read
             cost = 0
             if identity is not None and identity.user_id and self.users:
                 fresh = self.users.pool.get(identity.user_id)
                 if fresh is not None:
                     if ok:
-                        cost = self.users.pool.cost_of(fresh, tokens_in, tokens_out, ts=started, cache_read=cache_read,
+                        cost = self.users.pool.cost_of(fresh, bill_in, tokens_out, ts=started, cache_read=cache_read,
                                  channel_ratio=getattr(getattr(outcome, "key", None), "cache_read_ratio", None),
                                  channel_cache_price=getattr(getattr(outcome, "key", None), "cache_read_price_per_1k", None),
                                  cache_write=cache_creation,
-                                 channel_cache_write_price=getattr(getattr(outcome, "key", None), "cache_write_price_per_1k", None))
+                                 channel_cache_write_price=getattr(getattr(outcome, "key", None), "cache_write_price_per_1k", None),
+                                 model=model)
                         self.users.settle(identity.user_id, pre, cost)  # 多退少补
                     else:
                         # 流中断：上游已消费整段输入，按预扣额结清（不上浮也不退还）
@@ -6624,20 +7186,20 @@ class RelayHandler(_AdminHandler):
                         self.users.settle(identity.user_id, pre, pre)
                         cost = pre
             up_cost = (
-                outcome.key.upstream_cost(tokens_in, tokens_out, ts=started,
+                outcome.key.upstream_cost(bill_in, tokens_out, ts=started,
                                       cache_read=cache_read, model=model)
                 if getattr(outcome, "key", None) else 0
             )
             up_yuan = money.fmt9(
-                outcome.key.upstream_cost_yuan(tokens_in, tokens_out, ts=started,
+                outcome.key.upstream_cost_yuan(bill_in, tokens_out, ts=started,
                                            cache_read=cache_read, model=model)
             ) if getattr(outcome, "key", None) else ""
-            self._record(identity, ok, tokens_in, tokens_out)
+            self._record(identity, ok, bill_in, tokens_out)
             tool_search, tool_fetch, tool_image = getattr(usage, "tool_usage", (0, 0, 0))
             self._log_request(
                 started=started, dialect=dialect, model=model, identity=identity,
                 ok=ok, stream=True, status=200,
-                tokens_in=tokens_in, tokens_out=tokens_out,
+                tokens_in=bill_in, tokens_out=tokens_out,
                 cache_read=cache_read, cache_creation=cache_creation,
                 cost=cost, upstream_cost=up_cost, channel=outcome.label,
                 upstream_cost_yuan_str=up_yuan,
@@ -6662,28 +7224,31 @@ class RelayHandler(_AdminHandler):
         cache_read, cache_creation = cache_from_usage(usage)
         tokens_in = int(usage.get("input_tokens") or 0)
         tokens_out = int(usage.get("output_tokens") or 0)
+        # 同流式：IR input 不含缓存读，计费口径用含缓存读的总输入
+        bill_in = tokens_in + cache_read
         cost = 0
         if identity is not None and identity.user_id and self.users:
             fresh = self.users.pool.get(identity.user_id)
             if fresh is not None:
-                cost = self.users.pool.cost_of(fresh, tokens_in, tokens_out, ts=started, cache_read=cache_read,
+                cost = self.users.pool.cost_of(fresh, bill_in, tokens_out, ts=started, cache_read=cache_read,
                                  channel_ratio=getattr(getattr(outcome, "key", None), "cache_read_ratio", None),
                                  channel_cache_price=getattr(getattr(outcome, "key", None), "cache_read_price_per_1k", None),
                                  cache_write=cache_creation,
-                                 channel_cache_write_price=getattr(getattr(outcome, "key", None), "cache_write_price_per_1k", None))
+                                 channel_cache_write_price=getattr(getattr(outcome, "key", None), "cache_write_price_per_1k", None),
+                                 model=model)
                 self.users.settle(identity.user_id, pre, cost)  # 多退少补
         # 记账赶在写响应之前：响应字节一出去，客户端就可能立刻断开，
         # 账还没落盘就被读到旧值（测试里表现为偶发丢一次）。
         up_cost = (
-            outcome.key.upstream_cost(tokens_in, tokens_out, ts=started,
+            outcome.key.upstream_cost(bill_in, tokens_out, ts=started,
                                       cache_read=cache_read, model=model)
             if getattr(outcome, "key", None) else 0
         )
         up_yuan = money.fmt9(
-            outcome.key.upstream_cost_yuan(tokens_in, tokens_out, ts=started,
+            outcome.key.upstream_cost_yuan(bill_in, tokens_out, ts=started,
                                            cache_read=cache_read, model=model)
         ) if getattr(outcome, "key", None) else ""
-        self._record(identity, True, tokens_in, tokens_out)
+        self._record(identity, True, bill_in, tokens_out)
         if cache_key:
             self.response_cache.put(cache_key, outcome.message)
 
@@ -6707,9 +7272,10 @@ class RelayHandler(_AdminHandler):
         self._log_request(
             started=started, dialect=dialect, model=model, identity=identity,
             ok=True, stream=False, status=200,
-            tokens_in=tokens_in, tokens_out=tokens_out,
+            tokens_in=bill_in, tokens_out=tokens_out,
             cache_read=cache_read, cache_creation=cache_creation,
             cost=cost, upstream_cost=up_cost, channel=outcome.label,
+            upstream_cost_yuan_str=up_yuan,
             tool_search=tool_search, tool_fetch=tool_fetch, tool_image=tool_image,
         )
         if dialect == "openai":

@@ -110,6 +110,10 @@ def test_mobile_background_used_below_768px():
     assert css.startswith("body{")             # body 声明必须包在 body{} 里
     assert "}@media (max-width:768px)" in css  # 媒体查询在 body{} 外面（嵌套会失效）
     assert "url('https://p/m.webp')" in css
+    # 移动端必须走 position:fixed 层：长页面 scroll+cover 会把壁纸按整页高度放大
+    assert "body{background-image:none !important}" in css
+    assert "body::before{content:\"\";position:fixed" in css
+    assert "background-attachment:scroll" not in css
     bad = wallpaper.normalize({"bg_image_mobile": "https://p/m.webp');x=1"})
     assert bad["mobile_image"] == ""
     assert "@media (max-width:768px)" not in wallpaper.body_css(

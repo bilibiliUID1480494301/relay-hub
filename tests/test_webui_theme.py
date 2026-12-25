@@ -208,6 +208,10 @@ def test_webui_mobile_background_roundtrip_and_validation(tmp_path: Path) -> Non
             assert "https://cdn.example/d.webp" in html
             assert "@media (max-width:768px)" in html
             assert "https://cdn.example/m.webp" in html
+            # 移动端媒体查询必须在独立的 <style> 里：嵌在 body{} 声明块里会整条失效
+            assert "<style id=\"rh-wallpaper-mobile\">@media (max-width:768px){body{background-image:none !important}body::before{" in html
+            assert "url('https://cdn.example/m.webp') !important" in html
+            assert "https://cdn.example/d.webp');@media" not in html
 
 
 def test_public_assets_route_serves_images_and_blocks_traversal() -> None:

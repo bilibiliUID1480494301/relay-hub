@@ -116,6 +116,15 @@ class _Handler(BaseHTTPRequestHandler):
         self._record(body)
 
         server = self.server
+        if self.path.split("?")[0].endswith("/images/generations"):
+            if server.fail_status:  # type: ignore[attr-defined]
+                self._json(server.fail_status, {"error": "upstream is down"})  # type: ignore[attr-defined]
+                return
+            self._json(200, {
+                "created": int(time.time()),
+                "data": [{"b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}],
+            })
+            return
         if server.fail_status:  # type: ignore[attr-defined]
             self._json(server.fail_status, {"error": "upstream is down"})  # type: ignore[attr-defined]
             return

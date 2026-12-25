@@ -707,6 +707,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "long_ctx": None,
                     "intro": str(meta.get("intro") or ""),
                     "vendor": str(meta.get("vendor") or ""),
+                    "tags": list(meta.get("tags") or []),
                     "group_multiplier": round(mult, 4),
                     "time_multiplier": round(tmult, 4),
                     "has_time_rule": has_rule,

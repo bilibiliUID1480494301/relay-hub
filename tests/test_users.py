@@ -498,7 +498,7 @@ def test_user_logs_hide_upstream_channel_and_cost(tmp_path: Path) -> None:
     reqlog.record(
         log_path, token="mykey#1111", user="frank", model="glm-5.3", ok=True,
         tokens_in=120, tokens_out=30, cache_read=20, cost=2.0,
-        upstream_cost=1.0, channel="LinkCloud 正规上游（OpenAI 兼容）",
+        upstream_cost=1.0, channel="某（OpenAI 兼容）",
         latency_ms=321.5,
     )
     server = RelayServer(
@@ -516,7 +516,7 @@ def test_user_logs_hide_upstream_channel_and_cost(tmp_path: Path) -> None:
         status, logs, _ = _call(server.base_url, "/api/user/logs?days=7", cookie=sid)
         assert status == 200 and logs["ok"] and len(logs["entries"]) == 1
         dumped = json.dumps(logs, ensure_ascii=False)
-        assert "LinkCloud" not in dumped
+        assert "某（OpenAI" not in dumped
         assert "upstream_cost" not in dumped and "channel" not in dumped
         entry = logs["entries"][0]
         assert entry["model"] == "glm-5.3" and entry["tokens_in"] == 120
@@ -527,7 +527,7 @@ def test_user_logs_hide_upstream_channel_and_cost(tmp_path: Path) -> None:
         with urllib.request.urlopen(request, timeout=10) as resp:
             raw = resp.read().decode("utf-8-sig")
         assert raw.splitlines()[0] == "时间,模型,结果,输入tokens,输出tokens,缓存读,耗时ms,扣点"
-        assert "LinkCloud" not in raw
+        assert "某（OpenAI" not in raw
     finally:
         server.shutdown()
         server.server_close()

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import re
+
 import json
 import threading
 import urllib.error
@@ -349,3 +351,227 @@ def test_pricing_endpoint_switch_and_newapi_shape(tmp_path: Path, monkeypatch) -
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------- Claude Code 中继
+
+
+def test_ensure_claude_code_body_fills_fingerprint() -> None:
+    from relayhub.gateway.upstream import ensure_claude_code_body
+
+    body = ensure_claude_code_body({"model": "claude-opus-5-5", "messages": []})
+    assert body["system"][0]["text"].startswith("You are Claude Code")
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert re.match(
+        r"^user_[0-9a-f]{16,}_account_[0-9a-f-]{8,}_session_[0-9a-f-]{8,}$",
+        body["metadata"]["user_id"],
+    )
+    good_uid = ("user_" + "a" * 64 + "_account_11111111-2222-3333-4444-555555555555"
+                "_session_66666666-7777-8888-9999-aaaaaaaaaaaa")
+    body2 = ensure_claude_code_body({
+        "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+        "metadata": {"user_id": good_uid},
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert len(body2["system"]) == 1
+    assert body2["metadata"]["user_id"] == good_uid
+    body3 = ensure_claude_code_body({"system": "extra rules", "messages": []})
+    assert len(body3["system"]) == 2 and body3["system"][1]["text"] == "extra rules"
+    body4 = ensure_claude_code_body({"model": "x", "temperature": 0.5, "messages": [{"role": "user", "content": "hi"}]})
+    assert body4["temperature"] == 0.5 and body4["model"] == "x"
+
+
+def test_user_pool_client_policies_roundtrip(tmp_path) -> None:
+    from relayhub.gateway.users import UserPool
+
+    pool = UserPool(client_policies={"vip": "claude-code", "bad": "nope"})
+    assert pool.client_policies == {"vip": "claude-code"}
+    assert pool.client_policy_for("vip") == "claude-code"
+    assert pool.client_policy_for("default") == ""
+    path = tmp_path / "users.json"
+    pool.save(path)
+    loaded = UserPool.load(path)
+    assert loaded.client_policies == {"vip": "claude-code"}
+
+
+def test_claude_code_group_gate_and_outbound_relay(tmp_path) -> None:
+    """仅限 Claude Code 的分组：普通客户端 403；Claude Code 请求 200 且出站补齐指纹。"""
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from relayhub.gateway import reqlog as _reqlog
+    from relayhub.gateway.pool import KeyPool, UpstreamKey
+    from relayhub.gateway.router import KeyPoolRouter
+    from relayhub.gateway.service import RelayServer
+    from relayhub.gateway.tokens import DownstreamToken, TokenPool, TokenStore
+    from relayhub.gateway.users import User, UserPool, UserStore, hash_password
+    from support import FakeUpstream
+
+    with FakeUpstream(protocol="anthropic-messages") as up:
+        key = UpstreamKey(
+            key_id="claude-1", label="claude", base_url=up.base_url,
+            api_key="up_key", protocol="anthropic-messages",
+            models=("claude-opus-5-5",), model_windows={"claude-opus-5-5": 1000000},
+            group="vip", claude_code_relay=True, cost_multiplier=1.2,
+            model_prices={"claude-opus-5-5": {"in": 0.004, "out": 0.02, "cache_read": 0.0002}},
+            extra_headers={
+                "User-Agent": "claude-cli/2.1.0 (external, cli)",
+                "x-app": "cli",
+                "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
+            },
+        )
+        router = KeyPoolRouter(KeyPool([key]))
+        users_path = tmp_path / "users.json"
+        UserPool(
+            [User(user_id="u1", username="claudeuser", password_hash=hash_password("password8"), quota=100.0, group="vip")],
+            groups={"vip": 2.0},
+            model_prices={"claude-opus-5-5": {"in": 0.004, "out": 0.02, "cache_in": 0.0002}},
+            client_policies={"vip": "claude-code"},
+        ).save(users_path)
+        tokens_path = tmp_path / "tokens.json"
+        TokenPool([DownstreamToken(
+            token_id="tid-c1", name="ck", token="rh_claude", user_id="u1",
+            channel_group="vip",
+        )]).save(tokens_path)
+        log_path = tmp_path / "requests.jsonl"
+        server = RelayServer(
+            ("127.0.0.1", 0), router, api_key=None, event_delay=0.0,
+            users=UserStore(users_path), tokens=TokenStore(tokens_path),
+            request_log=log_path,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(headers: dict, body: dict) -> tuple[int, dict]:
+                req = urllib.request.Request(
+                    f"{server.base_url}/v1/messages",
+                    data=json.dumps(body).encode(), method="POST",
+                )
+                req.add_header("Content-Type", "application/json")
+                req.add_header("x-api-key", "rh_claude")
+                for k, v in headers.items():
+                    req.add_header(k, v)
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        return resp.status, json.loads(resp.read().decode())
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode())
+
+            body = {"model": "claude-opus-5-5", "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}]}
+            status, payload = post({"User-Agent": "python-urllib/3.11"}, body)
+            assert status == 403, payload
+            assert "Claude Code" in json.dumps(payload, ensure_ascii=False)
+            assert len(up.requests) == 0
+
+            cc_headers = {
+                "User-Agent": "claude-cli/2.1.0 (external, cli)",
+                "x-app": "cli",
+                "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
+            }
+            status, payload = post(cc_headers, body)
+            assert status == 200, payload
+            assert len(up.requests) == 1
+            seen = up.requests[0]
+            assert seen["path"].endswith("/messages")
+            assert seen["headers"]["user-agent"].startswith("claude-cli/")
+            assert seen["headers"]["x-app"] == "cli"
+            assert "claude-code-20250219" in seen["headers"]["anthropic-beta"]
+            sent = seen["body"]
+            assert sent["system"][0]["text"].startswith("You are Claude Code")
+            assert re.match(
+                r"^user_[0-9a-f]{16,}_account_[0-9a-f-]{8,}_session_[0-9a-f-]{8,}$",
+                sent["metadata"]["user_id"],
+            )
+            stored = UserPool.load(users_path)
+            spent = 100.0 - stored.get("u1").quota
+            assert spent == pytest.approx((7 * 0.004 + 5 * 0.02) / 1000 * 2.0, rel=1e-3)
+            lines = _reqlog.tail(log_path, limit=10)
+            assert lines and lines[-1]["ok"] is True
+            assert float(lines[-1]["upstream_cost_yuan_str"]) == pytest.approx(
+                (7 * 0.004 + 5 * 0.02) / 1000 * 1.2, rel=1e-3
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+def test_images_generations_endpoint_relays_and_bills_per_call(tmp_path) -> None:
+    """/v1/images/generations：转发上游 Images API、按次计费，非图像模型 404。"""
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from relayhub.gateway import reqlog as _reqlog
+    from relayhub.gateway.pool import KeyPool, UpstreamKey
+    from relayhub.gateway.router import KeyPoolRouter
+    from relayhub.gateway.service import RelayServer
+    from relayhub.gateway.tokens import DownstreamToken, TokenPool, TokenStore
+    from relayhub.gateway.users import User, UserPool, UserStore, hash_password
+    from support import FakeUpstream
+
+    with FakeUpstream(protocol="openai-chat") as up:
+        key = UpstreamKey(
+            key_id="img-1", label="img", base_url=up.base_url, api_key="up_key",
+            protocol="openai-chat", models=("gpt-image-2",), group="p",
+            model_protocols={"gpt-image-2": ("openai-images",)},
+            cost_multiplier=0.01,
+            model_prices={"gpt-image-2": {"per_call": 2.0}},
+        )
+        router = KeyPoolRouter(KeyPool([key]))
+        users_path = tmp_path / "users.json"
+        UserPool(
+            [User(user_id="u1", username="imguser", password_hash=hash_password("password8"), quota=10.0)],
+            groups={"p": 0.3},
+            model_prices={"gpt-image-2": {"per_call": 2.0}},
+        ).save(users_path)
+        tokens_path = tmp_path / "tokens.json"
+        TokenPool([DownstreamToken(token_id="tid-i1", name="ik", token="rh_img", user_id="u1", channel_group="p")]).save(tokens_path)
+        log_path = tmp_path / "requests.jsonl"
+        server = RelayServer(
+            ("127.0.0.1", 0), router, api_key=None, event_delay=0.0,
+            users=UserStore(users_path), tokens=TokenStore(tokens_path),
+            request_log=log_path,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(model: str) -> tuple[int, dict]:
+                req = urllib.request.Request(
+                    f"{server.base_url}/v1/images/generations",
+                    data=json.dumps({"model": model, "prompt": "a red dot", "size": "1024x1024"}).encode(),
+                    method="POST",
+                )
+                req.add_header("Content-Type", "application/json")
+                req.add_header("x-api-key", "rh_img")
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        return resp.status, json.loads(resp.read().decode())
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode())
+
+            status, payload = post("gpt-image-2")
+            assert status == 200, payload
+            assert payload["data"][0]["b64_json"]
+            assert len(up.requests) == 1
+            seen = up.requests[0]
+            assert seen["path"].endswith("/images/generations")
+            assert seen["headers"]["authorization"] == "Bearer up_key"
+            assert seen["body"]["model"] == "gpt-image-2"
+            # 按次 2 元 × 用户分组倍率 0.3（vip? 这里用 group p 但 OSS multiplier_for 看 user.group）
+            stored = UserPool.load(users_path)
+            spent = 10.0 - stored.get("u1").quota
+            assert spent == pytest.approx(2.0)
+            lines = _reqlog.tail(log_path, limit=10)
+            assert lines[-1]["ok"] is True and lines[-1]["dialect"] == "openai"
+            assert float(lines[-1]["upstream_cost_yuan_str"]) == pytest.approx(0.02)
+            up_before = len(up.requests)
+            status, payload = post("glm-5.3")
+            assert status == 404 and "图像" in json.dumps(payload, ensure_ascii=False)
+            assert len(up.requests) == up_before
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)

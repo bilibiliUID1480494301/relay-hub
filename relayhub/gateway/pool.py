@@ -34,9 +34,13 @@ PROTOCOL_PASSTHROUGH = "relayhub-passthrough"
 # 原生 Responses 通道：报文原样转发，只旁路解析 usage 计费。
 # 它**只接 /v1/responses**，绝不能参与普通 chat/messages 选路。
 PROTOCOL_OPENAI_RESPONSES = "openai-responses"
+# 图像生成端点（OpenAI Images API：POST /v1/images/generations）。
+# 作为「按模型的附加协议」挂在图像模型上（模型级 model_protocols），
+# 不参与 chat/messages 选路：只有 /v1/images/generations 入口会按它筛渠道。
+PROTOCOL_IMAGES = "openai-images"
 SUPPORTED_PROTOCOLS = (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI_CHAT,
                        PROTOCOL_GEMINI_API, PROTOCOL_PASSTHROUGH,
-                       PROTOCOL_OPENAI_RESPONSES)
+                       PROTOCOL_OPENAI_RESPONSES, PROTOCOL_IMAGES)
 
 
 def key_speaks(key: object, protocol: str) -> bool:
@@ -311,6 +315,12 @@ class UpstreamKey:
     # 额外请求头（如部分上游需要的 anthropic-beta）。
     # dict 以 JSON 形式随号池落盘，出站时原样合并进请求头。
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # Claude Code 指纹中继：部分官方订阅号池上游只放行 Claude Code 客户端
+    # （校验 User-Agent=claude-cli/*、system 前缀与 metadata.user_id）。
+    # 打开后出站请求自动补齐 system 前缀与合法 user_id（不改其它内容），
+    # 配合 extra_headers 模拟 Claude Code 指纹；下游是否只放行 Claude Code
+    # 由分组客户端策略（client_policies）控制。
+    claude_code_relay: bool = False
     # 剩余额度（credit 感知调度用）。-1 = 未知：未知的不参与 most_credits 排序，
     # 也不要当成 0 展示——「没记录过」和「用光了」是两回事。
     credits: int = -1
@@ -576,6 +586,7 @@ class UpstreamKey:
             extra_headers={
                 str(k): str(v) for k, v in (raw.get("extra_headers") or {}).items()
             },
+            claude_code_relay=bool(raw.get("claude_code_relay", False)),
             credits=int(raw.get("credits", -1)),
             credits_updated_at=float(raw.get("credits_updated_at", 0.0) or 0.0),
             cooldown_tier=str(raw.get("cooldown_tier", "")),
@@ -946,5 +957,6 @@ def key_from_spec(raw: dict) -> UpstreamKey:
         extra_headers={
             str(k): str(v) for k, v in (raw.get("extra_headers") or {}).items()
         },
+        claude_code_relay=bool(raw.get("claude_code_relay", False)),
         note=str(raw.get("note", "")),
     )
