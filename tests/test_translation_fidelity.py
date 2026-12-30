@@ -501,3 +501,123 @@ def test_reasoning_effort_reaches_anthropic_upstream_as_thinking() -> None:
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------- Claude adaptive thinking 与缓存断点
+
+
+def test_claude_adaptive_thinking_and_cache_breakpoints() -> None:
+    out = upstream.to_anthropic_request({
+        "model": "claude-opus-5-6",
+        "max_tokens": 32000,
+        "reasoning_effort": "high",
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "system", "content": "系统提示"},
+            {"role": "user", "content": "hi"},
+        ],
+    })
+    # 新世代 Claude：adaptive + output_config.effort，不再发已弃用/会被拒的 enabled+budget
+    assert out["thinking"] == {"type": "adaptive"}
+    assert out["output_config"] == {"effort": "high"}
+    # 缓存断点：system 末尾、最后一个自定义工具、最后一条消息末尾，共 3 个（<=4）
+    assert out["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert out["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert out["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert upstream._count_cache_control(out) == 3
+
+
+def test_claude_legacy_models_keep_budget_thinking() -> None:
+    out = upstream.to_anthropic_request({
+        "model": "claude-opus-4-5",
+        "max_tokens": 32768,
+        "reasoning_effort": "medium",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert out["thinking"] == {"type": "enabled", "budget_tokens": 8192}
+    assert "output_config" not in out
+    # 老模型同样补缓存断点（无 system/tools 时补最后一条消息）
+    assert out["messages"][-1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_claude_adaptive_thinking_off_and_effort_mapping() -> None:
+    off = upstream.to_anthropic_request({
+        "model": "claude-sonnet-5-6", "max_tokens": 8192, "reasoning_effort": "off",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert "thinking" not in off and "output_config" not in off
+    minimal = upstream.to_anthropic_request({
+        "model": "claude-sonnet-5-6", "reasoning_effort": "minimal",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert minimal["thinking"] == {"type": "adaptive"}
+    assert minimal["output_config"] == {"effort": "low"}
+
+
+def test_non_claude_model_translation_has_no_cache_control() -> None:
+    out = upstream.to_anthropic_request({
+        "model": "glm-5.2", "reasoning_effort": "high",
+        "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
+    })
+    assert isinstance(out["system"], str)
+    assert upstream._count_cache_control(out) == 0
+    assert out["thinking"]["type"] == "enabled"
+
+
+def test_openai_passthrough_explicit_adaptive_thinking() -> None:
+    out = upstream.to_anthropic_request({
+        "model": "claude-opus-5-6",
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "xhigh"},
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert out["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert out["output_config"] == {"effort": "xhigh"}
+
+
+def test_anthropic_adaptive_thinking_to_openai_effort() -> None:
+    base = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    assert upstream.to_openai_request({**base, "thinking": {"type": "adaptive"}, "output_config": {"effort": "xhigh"}})["reasoning_effort"] == "xhigh"
+    assert upstream.to_openai_request({**base, "thinking": {"type": "adaptive"}})["reasoning_effort"] == "high"
+    assert upstream.to_openai_request({**base, "thinking": {"type": "enabled", "budget_tokens": 4096}})["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in upstream.to_openai_request({**base, "thinking": {"type": "disabled"}})
+    assert upstream.to_openai_request({**base, "output_config": {"effort": "low"}})["reasoning_effort"] == "low"
+
+
+def test_anthropic_outbound_enabled_to_adaptive_for_new_models() -> None:
+    new = upstream._anthropic_outbound({
+        "model": "claude-opus-5-6",
+        "thinking": {"type": "enabled", "budget_tokens": 8192, "display": "summarized"},
+        "messages": [],
+    })
+    assert new["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert new["output_config"] == {"effort": "medium"}
+    legacy = upstream._anthropic_outbound({
+        "model": "claude-opus-4-5", "thinking": {"type": "enabled", "budget_tokens": 8192}, "messages": [],
+    })
+    assert legacy["thinking"] == {"type": "enabled", "budget_tokens": 8192}
+    mid = upstream._anthropic_outbound({
+        "model": "claude-sonnet-4-6", "thinking": {"type": "enabled", "budget_tokens": 4096}, "messages": [],
+    })
+    assert mid["thinking"]["type"] == "enabled"
+
+
+def test_claude_code_prefix_respects_breakpoint_limit() -> None:
+    from relayhub.gateway.upstream import ensure_claude_code_body
+
+    payload = {
+        "model": "claude-opus-5-6",
+        "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+        "tools": [{"name": "t", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}},
+        ]}],
+    }
+    assert upstream._count_cache_control(payload) == 4
+    out = ensure_claude_code_body(payload)
+    assert "cache_control" not in out["system"][0]  # 前缀块不再多占一个断点
+    assert upstream._count_cache_control(out) == 4
+    # 完全没有断点时仍给前缀加（保持原行为）
+    out2 = ensure_claude_code_body({"model": "claude-opus-5-6", "messages": []})
+    assert out2["system"][0]["cache_control"] == {"type": "ephemeral"}

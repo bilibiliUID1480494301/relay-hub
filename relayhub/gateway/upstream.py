@@ -526,6 +526,25 @@ def _anthropic_outbound(payload: dict[str, Any]) -> dict[str, Any]:
     """
     out = dict(payload)
     out.pop("reasoning_effort", None)
+    caps = _claude_caps(out.get("model"))
+    thinking = out.get("thinking")
+    if (caps.get("adaptive") and not caps.get("legacy_enabled")
+            and isinstance(thinking, dict) and str(thinking.get("type")) == "enabled"):
+        # 4.7+ / 5.x 已拒绝旧式 enabled+budget_tokens：降级成 adaptive + effort，
+        # 第三方客户端还在发旧字段时不至于直接 400。
+        budget = int(thinking.get("budget_tokens") or 0)
+        converted: dict[str, Any] = {"type": "adaptive"}
+        for key in ("display",):
+            if key in thinking:
+                converted[key] = thinking[key]
+        out["thinking"] = converted
+        level = "high" if budget >= 16000 else ("medium" if budget >= 4000 else ("low" if budget > 0 else ""))
+        if level:
+            oc = out.get("output_config") if isinstance(out.get("output_config"), dict) else {}
+            oc = dict(oc)
+            if not str(oc.get("effort") or "").strip():
+                oc["effort"] = level
+            out["output_config"] = oc
     return out
 
 
@@ -548,6 +567,104 @@ def _effort_to_thinking_budget(effort: str) -> int:
     return _EFFORT_BUDGETS.get(word, 0)
 
 
+_CLAUDE_MODEL_RE = re.compile(
+    r"claude-(?:(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d+))?|(\d+)(?:[.-](\d+))?-(opus|sonnet|haiku))",
+    re.I,
+)
+_ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _claude_caps(model: Any) -> dict[str, Any]:
+    """从模型名推断 Claude 的 thinking 能力。
+
+    - adaptive（thinking.type=adaptive）自 4.6 / 5.x 世代起支持；
+    - 4.7+ 与 5.x 已不接受旧式 enabled + budget_tokens（上游直接 400），
+      <=4.6 仍接受 enabled（4.6 标记为弃用但可用）；
+    - 无法识别（非 Claude 模型名 / 第三方别名）返回 {}，调用方保持原行为。
+    """
+    m = _CLAUDE_MODEL_RE.search(str(model or ""))
+    if not m:
+        return {}
+    if m.group(1):
+        family, major, minor = m.group(1).lower(), int(m.group(2)), int(m.group(3) or 0)
+    else:
+        family, major, minor = m.group(6).lower(), int(m.group(4)), int(m.group(5) or 0)
+    if family in ("fable", "mythos"):
+        adaptive = major >= 5
+        legacy_enabled = not adaptive
+    else:
+        ver = major * 100 + minor
+        adaptive = ver >= 406
+        legacy_enabled = ver < 407
+    return {
+        "family": family,
+        "major": major,
+        "minor": minor,
+        "adaptive": adaptive,
+        "legacy_enabled": legacy_enabled,
+    }
+
+
+def _effort_to_anthropic_effort(effort: str) -> str:
+    """OpenAI reasoning_effort → Anthropic output_config.effort（无效时返回空串）。"""
+    word = (effort or "").strip().lower()
+    if word == "minimal":
+        return "low"
+    return word if word in _ANTHROPIC_EFFORTS else ""
+
+
+def _count_cache_control(obj: Any) -> int:
+    """统计请求体内已有的 cache_control 断点个数（Anthropic 上限 4 个）。"""
+    if isinstance(obj, dict):
+        n = 1 if "cache_control" in obj else 0
+        return n + sum(_count_cache_control(v) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(_count_cache_control(v) for v in obj)
+    return 0
+
+
+def _inject_anthropic_cache(out: dict[str, Any], model: Any) -> None:
+    """OpenAI 方言没有缓存断点概念：翻成 Anthropic 请求时补显式断点。
+
+    只对识别为 Claude 的模型补（其它 Anthropic 兼容模型未必接受 cache_control）；
+    依次放 system 末尾、最后一个自定义工具、最后一条消息末尾（最多 3 个，留余量），
+    已有断点会占用 4 个上限的名额，超出则不再补。
+    """
+    if not _claude_caps(model):
+        return
+    slots = 4 - _count_cache_control(out)
+    if slots <= 0:
+        return
+    marker = {"type": "ephemeral"}
+    sys_val = out.get("system")
+    if isinstance(sys_val, str) and sys_val.strip() and slots > 0:
+        out["system"] = [{"type": "text", "text": sys_val, "cache_control": dict(marker)}]
+        slots -= 1
+    tools = out.get("tools")
+    if isinstance(tools, list) and tools and slots > 0:
+        last_tool = tools[-1]
+        if isinstance(last_tool, dict) and "input_schema" in last_tool and "cache_control" not in last_tool:
+            out["tools"] = [*tools[:-1], {**last_tool, "cache_control": dict(marker)}]
+            slots -= 1
+    msgs = out.get("messages")
+    if isinstance(msgs, list) and msgs and slots > 0:
+        last_msg = msgs[-1]
+        if isinstance(last_msg, dict):
+            content = last_msg.get("content")
+            if isinstance(content, str) and content.strip():
+                out["messages"] = [*msgs[:-1], {
+                    **last_msg,
+                    "content": [{"type": "text", "text": content, "cache_control": dict(marker)}],
+                }]
+            elif isinstance(content, list) and content and isinstance(content[-1], dict):
+                blk = content[-1]
+                if blk.get("type") in ("text", "image", "document", "tool_use", "tool_result") and "cache_control" not in blk:
+                    out["messages"] = [*msgs[:-1], {
+                        **last_msg,
+                        "content": [*content[:-1], {**blk, "cache_control": dict(marker)}],
+                    }]
+
+
 # Claude Code 官方订阅号池的客户端指纹：system 第一块 + metadata.user_id 格式。
 _CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 _CLAUDE_UID_RE = re.compile(
@@ -562,11 +679,11 @@ def ensure_claude_code_body(payload: dict[str, Any]) -> dict[str, Any]:
     用于只放行 Claude Code 的上游号池组（见 UpstreamKey.claude_code_relay）。
     """
     out = dict(payload)
-    prefix_block = {
-        "type": "text",
-        "text": _CLAUDE_CODE_SYSTEM,
-        "cache_control": {"type": "ephemeral"},
-    }
+    prefix_block: dict[str, Any] = {"type": "text", "text": _CLAUDE_CODE_SYSTEM}
+    # Anthropic 最多 4 个 cache_control 断点：客户端已自带断点时不再给前缀加，
+    # 否则可能凑成第 5 个被上游 400 拒绝（已有断点本身也会缓存前缀）。
+    if _count_cache_control(out) == 0:
+        prefix_block["cache_control"] = {"type": "ephemeral"}
     system = out.get("system")
     has_prefix = False
     if isinstance(system, str):
@@ -764,7 +881,10 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
         out["reasoning_effort"] = effort.strip().lower()
     else:
         thinking = payload.get("thinking")
-        if isinstance(thinking, dict) and str(thinking.get("type")) == "enabled":
+        ttype = str(thinking.get("type") or "") if isinstance(thinking, dict) else ""
+        oc = payload.get("output_config") if isinstance(payload.get("output_config"), dict) else {}
+        oc_effort = str(oc.get("effort") or "").strip().lower()
+        if ttype == "enabled":
             budget = int(thinking.get("budget_tokens") or 0)
             if budget >= 16000:
                 out["reasoning_effort"] = "high"
@@ -772,6 +892,11 @@ def to_openai_request(payload: dict[str, Any]) -> dict[str, Any]:
                 out["reasoning_effort"] = "medium"
             elif budget > 0:
                 out["reasoning_effort"] = "low"
+        elif ttype == "adaptive":
+            # adaptive 思维没有固定预算：显式 effort 优先，否则按高深度处理
+            out["reasoning_effort"] = oc_effort if oc_effort in ("low", "medium", "high", "xhigh", "max") else "high"
+        elif oc_effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            out["reasoning_effort"] = oc_effort
     # 把 OpenAI 带进来、IR 暂存在 _extras 的参数回填（OpenAI 不认 top_k，别塞）。
     extras = payload.get("_extras") or {}
     if extras.get("response_format") and "response_format" not in out:
@@ -1067,17 +1192,39 @@ def to_anthropic_request(payload: dict[str, Any]) -> dict[str, Any]:
     # 同时翻成 Anthropic 原生 thinking.budget_tokens（给 Anthropic 上游用；
     # 出站前 _anthropic_outbound 会去掉 reasoning_effort 原文）。
     effort = payload.get("reasoning_effort")
+    caps = _claude_caps(out.get("model"))
     if isinstance(effort, str) and effort.strip():
         effort = effort.strip().lower()
         out["reasoning_effort"] = effort
         budget = _effort_to_thinking_budget(effort)
         max_tokens = int(out.get("max_tokens") or 0)
-        # Anthropic 约束：1024 <= budget_tokens < max_tokens；给正文留至少 1024 token，
-        # 否则 max_tokens=4096 + high 会把预算全给思考、正文被截断。
-        if budget and max_tokens >= 2048:
+        if caps.get("adaptive"):
+            # 4.6+ / 5.x：adaptive + output_config.effort；旧式 enabled+budget_tokens
+            # 在 4.7+ / 5.x 上会被上游 400 拒绝。
+            if budget:
+                out["thinking"] = {"type": "adaptive"}
+                level = _effort_to_anthropic_effort(effort)
+                if level:
+                    oc = out.get("output_config") if isinstance(out.get("output_config"), dict) else {}
+                    oc = dict(oc)
+                    oc["effort"] = level
+                    out["output_config"] = oc
+        elif budget and max_tokens >= 2048:
+            # Anthropic 约束：1024 <= budget_tokens < max_tokens；给正文留至少 1024 token，
+            # 否则 max_tokens=4096 + high 会把预算全给思考、正文被截断。
             budget = min(budget, max_tokens - 1024)
             if budget >= 1024:
                 out["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    # 客户端经 OpenAI 兼容层显式传了 Anthropic 原生字段（extra_body 之类）时原样保留，
+    # 例如 thinking={"type":"adaptive","display":"summarized"} + output_config。
+    explicit_thinking = payload.get("thinking")
+    if isinstance(explicit_thinking, dict) and str(explicit_thinking.get("type")) in ("adaptive", "enabled", "disabled"):
+        out["thinking"] = dict(explicit_thinking)
+    if isinstance(payload.get("output_config"), dict):
+        oc = out.get("output_config") if isinstance(out.get("output_config"), dict) else {}
+        out["output_config"] = {**dict(payload["output_config"]), **oc}
+    # OpenAI 客户端没有缓存断点概念：翻译成 Claude 请求时补显式缓存断点，否则永远不会有缓存命中。
+    _inject_anthropic_cache(out, out.get("model"))
     return out
 
 
